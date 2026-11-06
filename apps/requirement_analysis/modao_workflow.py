@@ -2187,9 +2187,18 @@ class ModaoWorkflow:
                     p.current_stage = stage
                 if status:
                     p.stage_status = status
+                # 与 ModaoPage.mark_stage 保持一致：重跑到某阶段后，
+                # 只保留更高阶段的待重跑标记（超出 1..4 的越界值一并清掉）。
+                # 否则任务级跑完会把 stage_status 直接抹成 done，
+                # 让「冒烟还没重跑」的画布看起来已经没问题。
+                if status == 'done':
+                    pending = sorted(s for s in p.get_rerun_stages() if stage < int(s) <= 4)
+                    p.set_rerun_stages(pending)
+                    if pending:
+                        p.stage_status = 'needs_rerun'
                 if error is not None:
                     p.error_message = error
-                p.save(update_fields=['current_stage', 'stage_status', 'error_message'])
+                p.save(update_fields=['current_stage', 'stage_status', 'error_message', 'rerun_stages'])
         except Exception as e:
             logger.warning('[_advance_selected_pages] 同步画布进度失败: %s', e)
 
@@ -2727,7 +2736,7 @@ class ModaoWorkflow:
             # 画布级独立产物
             p.page_summary = out or ''
             p.mark_stage(1, status='done', log=f'结构化完成（{len(out or "")} 字符）')
-            p.save(update_fields=['page_summary', 'current_stage', 'stage_status', 'work_log'])
+            p.save(update_fields=['page_summary', 'current_stage', 'stage_status', 'work_log', 'rerun_stages'])
             per_page_summaries.append({'page': p.page_name, 'summary': out or ''})
             self._log(f'  ✔ 画布 [{p.page_name}] 结构化完成')
         # 维护全局合并视图：所有已有 page_summary 的画布合并（含本次未参与的）
@@ -2992,7 +3001,7 @@ class ModaoWorkflow:
                 log_cnt = 0
             p.page_clarification = p_out
             p.mark_stage(2, status='done', log=f'澄清完成（{log_cnt} 项）')
-            p.save(update_fields=['page_clarification', 'current_stage', 'stage_status', 'work_log'])
+            p.save(update_fields=['page_clarification', 'current_stage', 'stage_status', 'work_log', 'rerun_stages'])
         self.prototype.status = 'extracted'
         self.prototype.current_stage = 2
         self.prototype.save()
@@ -3968,7 +3977,7 @@ class ModaoWorkflow:
                 logger.warning(f'P0 配额收敛失败（不影响主流程）: {_e}')
             page.page_testpoints_json = json.dumps(all_final_tps, ensure_ascii=False)
             page.mark_stage(3, status='done', log=f'测试点合并完成（{len(all_final_tps)} 条）')
-            page.save(update_fields=['page_testpoints_json', 'current_stage', 'stage_status', 'work_log'])
+            page.save(update_fields=['page_testpoints_json', 'current_stage', 'stage_status', 'work_log', 'rerun_stages'])
             release_merge_collection(self.session_id)
             return {
                 'modules': len(modules),
@@ -4348,7 +4357,7 @@ class ModaoWorkflow:
         if page is not None:
             # 单画布模式：仅推进该画布进度，不落全局字段
             page.mark_stage(4, status='done', log=f'用例生成完成（{len(all_cases)} 条）')
-            page.save(update_fields=['current_stage', 'stage_status', 'work_log'])
+            page.save(update_fields=['current_stage', 'stage_status', 'work_log', 'rerun_stages'])
             self.prototype.status = 'designing'
             self.prototype.save(update_fields=['status'])
             self._log(f'画布[{page.page_name}] 用例生成完成！共 {len(all_final_tps)} 测试点 / {len(all_cases)} 用例')

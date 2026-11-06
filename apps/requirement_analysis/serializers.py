@@ -467,6 +467,9 @@ class ModaoPageLightSerializer(serializers.ModelSerializer):
             'selected', 'current_stage', 'stage_status',
             'screenshot', 'screenshot_segments', 'recognition_note',
             'work_log', 'error_message', 'text',
+            # 2026-11-06：看板要展示「需重跑」的具体阶段（哪几步失效），
+            # 该字段仅几十字节，放轻量接口里不影响首屏体积。
+            'rerun_stages',
         ]
 
 
