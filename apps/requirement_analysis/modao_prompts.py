@@ -20,7 +20,7 @@ _INPUT_KEYS = {
     'risk_extended_testpoints', 'pci_blocked_scenarios', 'draft_testpoints',
     'generated_testcases_json', 'smoke_testcases_json', 'final_testpoints_json', 'stage2_issues',
     'converged_conclusions', 'expected_module_list', 'module_skeleton', 'focus_instruction',
-    'c3_precheck',
+    'c3_precheck', 'smoke_max_count',
 }
 
 
@@ -50,6 +50,8 @@ P3_CASE_GEN = 'p3_case_gen'
 P4_SMOKE_EXTRACT = 'p4_smoke_extract'
 # 冒烟直通车：不依赖 p3 已生成用例，直接基于阶段1结构化摘要编写冒烟用例
 P4_SMOKE_DIRECT = 'p4_smoke_direct'
+# 冒烟直通车·任务级：跨画布候选超上限时的全局精选
+P4_SMOKE_CURATE = 'p4_smoke_curate'
 P5_RISK_IDENTIFY = 'p5_risk_identify'
 P6_PCI_IDENTIFY = 'p6_pci_identify'
 P7_MERGE_DEDUP = 'p7_merge_dedup'

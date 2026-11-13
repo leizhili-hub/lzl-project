@@ -136,3 +136,51 @@ class SmokePostProcessTests(SimpleTestCase):
         self.assertIn('UI适配', SMOKE_NEGATIVE_KEYWORDS)
         self.assertIn('机型适配', SMOKE_NEGATIVE_KEYWORDS)
         self.assertTrue(hasattr(modao_views, 'modao_smoke_direct'))
+
+
+class SmokeGlobalCurateTests(SimpleTestCase):
+    """任务级冒烟直通车全局统筹契约（_curate_global_smoke）：
+
+    - 候选 ≤60 时不调 LLM，直接排序落库
+    - 候选 >60 且 LLM 不可用时回退按序截断，execution_order 重排为 1..60
+    - 只写 prototype.smoke_json，不写单画布字段
+    """
+
+    def _wf(self, llm=None):
+        from types import SimpleNamespace
+        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
+        wf = ModaoWorkflow.__new__(ModaoWorkflow)
+        wf._log = lambda *a, **k: None
+        proto = SimpleNamespace(smoke_json='', saved_fields=[])
+        proto.save = lambda update_fields=None: proto.saved_fields.append(update_fields)
+        wf.prototype = proto
+        wf._llm = llm or (lambda *a, **k: (_ for _ in ()).throw(AssertionError('不应调用 LLM')))
+        return wf
+
+    def _cases(self, n):
+        return [{'id': f'P{(i % 3) + 1}-SMOKE-{i:03d}', 'title': f'用例{i}',
+                 'module': f'模块{(i % 3) + 1}', 'execution_order': i,
+                 '_source_pid': i, '_source_page': f'P{(i % 3) + 1} 画布'} for i in range(1, n + 1)]
+
+    def test_under_limit_no_llm(self):
+        import json as _json
+        wf = self._wf()  # _llm 被调用即失败
+        wf._curate_global_smoke(self._cases(10))
+        data = _json.loads(wf.prototype.smoke_json)
+        self.assertEqual(len(data['smoke_testcases']), 10)
+        self.assertFalse(data['smoke_overview']['truncated'])
+        self.assertEqual(data['smoke_overview']['scope'], '全需求链接')
+        self.assertEqual(wf.prototype.saved_fields, [['smoke_json']])
+
+    def test_over_limit_fallback_truncate(self):
+        import json as _json
+        from apps.requirement_analysis.modao_workflow import SMOKE_MAX_COUNT
+        wf = self._wf(llm=lambda *a, **k: (_ for _ in ()).throw(RuntimeError('LLM 挂了')))
+        wf._curate_global_smoke(self._cases(70))
+        data = _json.loads(wf.prototype.smoke_json)
+        ov = data['smoke_overview']
+        self.assertEqual(len(data['smoke_testcases']), SMOKE_MAX_COUNT)
+        self.assertTrue(ov['truncated'])
+        self.assertEqual(ov['suggested_count'], 70)
+        self.assertEqual([t['execution_order'] for t in data['smoke_testcases']],
+                         list(range(1, SMOKE_MAX_COUNT + 1)))

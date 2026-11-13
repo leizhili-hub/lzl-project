@@ -135,6 +135,8 @@
               :value="p.id" />
           </el-select>
           <span class="cases-count">共 {{ filteredCases.length }} 条正式用例 / {{ filteredSmoke.length }} 条冒烟</span>
+          <el-button type="warning" size="small" :loading="busy" style="margin-left: auto"
+            @click="runTaskSmokeDirect">🚀 生成冒烟测试</el-button>
         </div>
 
         <el-empty v-if="!filteredCases.length && !filteredSmoke.length" description="尚无任何用例产物" />
@@ -161,7 +163,7 @@
           <div v-if="filteredSmoke.length" class="smoke-block">
             <h4>冒烟测试用例<span v-if="smokeMeta.has" class="smoke-meta">（共 {{ filteredSmoke.length }} 条<template v-if="smokeMeta.suggested"> / AI 建议 {{ smokeMeta.suggested }} 条</template>）</span></h4>
             <el-alert v-if="smokeMeta.truncated" type="warning" :closable="false" show-icon
-              title="已达单画布冒烟条数上限 60 条，部分模块未覆盖" style="margin-bottom: 8px" />
+              title="已达冒烟条数上限 60 条，部分内容未覆盖" style="margin-bottom: 8px" />
             <el-table :data="filteredSmoke" size="small" border stripe max-height="360">
               <el-table-column type="index" width="48" />
               <el-table-column label="用例标题" min-width="220">
@@ -200,7 +202,6 @@
           <el-button size="small" :loading="busy" @click="runCanvasStage('clarify', focused)">🔍 澄清</el-button>
           <el-button size="small" :loading="busy" @click="runCanvasStage('design', focused)">📐 测试设计</el-button>
           <el-button size="small" type="primary" :loading="busy" @click="runCanvasStage('generate-cases', focused)">📋 生成用例</el-button>
-          <el-button size="small" type="warning" :loading="busy" @click="runCanvasStage('smoke-direct', focused)">🚀 生成冒烟测试</el-button>
         </div>
 
         <el-steps :active="focused.current_stage" align-center finish-status="success" class="detail-steps">
@@ -331,7 +332,29 @@ export default {
       }
       return out
     },
+    globalSmoke() {
+      // 任务级冒烟直通车产物：整个需求链接一份全局清单（≤60 条），存 prototype.smoke_json。
+      // 存在即优先展示（用户决策：任务级运行不保留单画布冒烟产物）。
+      try {
+        const g = JSON.parse((this.proto && this.proto.smoke_json) || '{}')
+        if (Array.isArray(g.smoke_testcases) && g.smoke_testcases.length) {
+          return g.smoke_testcases.map(tc => {
+            const inner = tc.testcase || tc
+            return {
+              title: inner.title || inner.name || inner.case_name || '',
+              steps: inner.test_steps || inner.steps || '',
+              expected: inner.pass_criteria || inner.expected || '',
+              sourceCanvas: inner._source_page || '',
+              sourceCanvasId: inner._source_pid || null,
+            }
+          })
+        }
+      } catch (e) { /* smoke_json 为空或旧结构时回退画布级聚合 */ }
+      return null
+    },
     allSmoke() {
+      const global = this.globalSmoke()
+      if (global) return global
       const out = []
       for (const p of this.pages) {
         const source = this.canvasLabel(p)
@@ -349,8 +372,16 @@ export default {
       return out
     },
     smokeMeta() {
-      // 冒烟后处理元数据（suggested_count/final_count/truncated/filtered_negative），
-      // 供「冒烟测试用例」块标题展示「实际 M 条 / AI 建议 N 条」与截断告警。
+      // 冒烟元数据（suggested_count/final_count/truncated），标题展示「实际 M 条 / AI 建议 N 条」与截断告警。
+      // 有任务级全局清单时读全局 overview，否则聚合各画布 overview。
+      if (this.globalSmoke()) {
+        try {
+          const ov = JSON.parse((this.proto && this.proto.smoke_json) || '{}').smoke_overview
+          if (ov) {
+            return { has: true, suggested: Number(ov.suggested_count) || 0, truncated: !!ov.truncated }
+          }
+        } catch (e) { /* 忽略，走画布级聚合 */ }
+      }
       let suggested = 0, truncated = false, has = false
       for (const p of this.pages) {
         if (this.caseFilter !== 'all' && p.id !== this.caseFilter) continue
@@ -790,6 +821,39 @@ export default {
         return true
       } catch (e) {
         return false
+      }
+    },
+    async runTaskSmokeDirect() {
+      // 任务级冒烟直通车：对整个需求链接生成一份全局冒烟清单（≤60 条，不落单画布产物）
+      if (this.busy) return
+      const structPages = (this.pages || []).filter(p => (p.page_summary || '').trim())
+      if (!structPages.length) {
+        this.$message.warning('还没有画布完成结构化，请先运行「🔧 结构化」')
+        return
+      }
+      try {
+        await this.$confirm(
+          `将对本任务已结构化的 ${structPages.length} 个画布生成一份全局冒烟测试用例` +
+          `（整个需求链接共用上限 60 条，跨画布统筹排序，预计需要几分钟）。是否继续？`,
+          '生成冒烟测试',
+          { type: 'info', confirmButtonText: '开始生成', cancelButtonText: '取消' }
+        )
+      } catch (e) {
+        return
+      }
+      this.busy = true
+      try {
+        await request({
+          url: `${this.base()}/${this.protoId}/smoke-direct/`,
+          method: 'post',
+          data: {},
+        })
+        this.$message.success('已提交全局冒烟测试生成，完成后列表自动刷新')
+        this.startPoll()
+      } catch (e) {
+        this.$message.error('提交失败：' + (e.response?.data?.detail || e.message))
+      } finally {
+        this.busy = false
       }
     },
     async runCanvasStage(action, page) {

@@ -31,7 +31,7 @@ from apps.requirement_analysis.modao_prompts import (
     render_prompt,
     P0_REQUIREMENT_STRUCT, P1_MODULE_SPLIT, P2_TESTPOINT_GEN, P3_CASE_GEN,
     P4_SMOKE_EXTRACT, P5_RISK_IDENTIFY, P6_PCI_IDENTIFY, P7_MERGE_DEDUP, P8_QUALITY_CHECK,
-    P4_SMOKE_DIRECT,
+    P4_SMOKE_DIRECT, P4_SMOKE_CURATE,
 )
 from apps.requirement_analysis.vector_store import (
     get_merge_collection, release_merge_collection,
@@ -4700,18 +4700,21 @@ class ModaoWorkflow:
     def run_smoke_direct(self):
         """冒烟直通车：跳过 p1/p2/p3 完整用例流程，直接基于阶段1结构化摘要生成冒烟用例。
 
-        - 画布级运行（构造传了 page_ids）只处理目标画布，写 page_smoke_json；
-        - 任务级运行（无 page_ids）处理全部选中画布，并维护全局 smoke_json 合并视图；
+        - 画布级运行（构造传了 page_ids）：处理目标画布，写各画布 page_smoke_json；
+        - 任务级运行（无 page_ids）：处理全部选中画布，**不写单画布产物**（避免看板散乱），
+          各画布候选只在内存中合并 → 全局精选/截断到 SMOKE_MAX_COUNT → 写 prototype.smoke_json；
         - 前置条件：画布已完成阶段1结构化（page_summary 非空），未完成的跳过并记日志；
         - 不推进 current_stage / rerun_stages：冒烟直通车是旁路产物，
           看板阶段标签仍反映真实流水线进度。
         """
+        task_level = self.page_ids is None
         pages = list(self._target_pages_qs())
         if not pages:
             self._log('冒烟直通车：没有可处理的画布，中止')
             return {'generated': 0}
-        self._log(f'开始冒烟直通车生成（{len(pages)} 个画布，上限 {SMOKE_MAX_COUNT} 条/画布）...')
-        generated, skipped = 0, []
+        self._log(f'开始冒烟直通车生成（{len(pages)} 个画布，' +
+                  (f'全局限额 {SMOKE_MAX_COUNT} 条' if task_level else f'上限 {SMOKE_MAX_COUNT} 条/画布') + '）...')
+        generated, skipped, all_cases = 0, [], []
         for p in pages:
             if TERMINATE_REQUESTED.get(self.prototype.id):
                 TERMINATE_REQUESTED.pop(self.prototype.id, None)
@@ -4726,24 +4729,85 @@ class ModaoWorkflow:
             out = self._llm(self.analyzer_config, prompt, max_tokens=8000, temperature=0)
             smoke_json = _parse_yaml(_extract_block(out, 'yaml')) or {}
             smoke_json = self._smoke_post_process(smoke_json, page_name=p.page_name)
-            p.page_smoke_json = json.dumps(smoke_json, ensure_ascii=False)
-            ts = timezone.now().strftime('%Y-%m-%d %H:%M:%S')
-            p.work_log = (p.work_log or '') + (
-                f'[{ts}] 冒烟直通车生成 {smoke_json["smoke_overview"].get("final_count", 0)} 条冒烟用例\n')
-            p.save(update_fields=['page_smoke_json', 'work_log'])
+            cases = smoke_json.get('smoke_testcases') or []
+            if task_level:
+                # 任务级：候选只留内存；id 加 P{页码} 前缀防跨画布编号冲突（各画布 AI 都从 001 起编）
+                for tc in cases:
+                    if isinstance(tc, dict):
+                        tc['id'] = f'P{p.page_no}-{tc.get("id") or "SMOKE-000"}'
+                        tc['_source_pid'] = p.id
+                        tc['_source_page'] = f'P{p.page_no} {p.page_name}'
+                all_cases.extend(cases)
+            else:
+                p.page_smoke_json = json.dumps(smoke_json, ensure_ascii=False)
+                ts = timezone.now().strftime('%Y-%m-%d %H:%M:%S')
+                p.work_log = (p.work_log or '') + (
+                    f'[{ts}] 冒烟直通车生成 {smoke_json["smoke_overview"].get("final_count", 0)} 条冒烟用例\n')
+                p.save(update_fields=['page_smoke_json', 'work_log'])
             generated += 1
-        # 任务级运行时维护全局 smoke_json 合并视图（复用现有合并逻辑，画布级运行不动全局）
-        if self.page_ids is None:
-            try:
-                _, smoke = self._merge_page_testcases()
-                if smoke:
-                    self.prototype.smoke_json = json.dumps(smoke, ensure_ascii=False)
-                    self.prototype.save(update_fields=['smoke_json'])
-            except Exception as e:
-                logger.warning('[run_smoke_direct] 合并全局冒烟视图失败: %s', e)
-        self._log(f'冒烟直通车完成：生成 {generated} 个画布' +
+        # 任务级：全局精选 + 总量 60 硬上限，只写 prototype.smoke_json（不落单画布字段）
+        if task_level and all_cases:
+            self._curate_global_smoke(all_cases)
+        self._log(f'冒烟直通车完成：处理 {generated} 个画布' +
                   (f'，跳过未结构化 {len(skipped)} 个（{"、".join(skipped)}）' if skipped else ''))
         return {'generated': generated, 'skipped': skipped}
+
+    def _curate_global_smoke(self, all_cases):
+        """任务级冒烟全局统筹：候选合并 → 超上限时 LLM 精选（失败回退按序截断）→ 写全局 smoke_json。
+
+        只写 prototype.smoke_json，不回写单画布 page_smoke_json（用户决策：任务级不保留单画布产物）。
+        """
+        total = len(all_cases)
+        if total > SMOKE_MAX_COUNT:
+            compact = [{'id': tc.get('id'), 'source': tc.get('_source_page'),
+                        'module': tc.get('module'), 'title': tc.get('title'),
+                        'type': tc.get('type')} for tc in all_cases]
+            prompt = render_prompt(P4_SMOKE_CURATE,
+                                   smoke_testcases_json=json.dumps(compact, ensure_ascii=False),
+                                   smoke_max_count=SMOKE_MAX_COUNT)
+            curated = []
+            try:
+                out = self._llm(self.analyzer_config, prompt, max_tokens=2000, temperature=0)
+                picked = _parse_yaml(_extract_block(out, 'yaml')) or {}
+                picked_ids = [str(x) for x in (picked.get('picked_ids') or [])] if isinstance(picked, dict) else []
+                by_id = {}
+                for tc in all_cases:
+                    by_id.setdefault(str(tc.get('id')), tc)
+                curated = [by_id[i] for i in picked_ids if i in by_id]
+            except Exception as e:
+                logger.warning('[冒烟直通车] 全局精选 LLM 调用失败，回退按序截断: %s', e)
+            if curated:
+                self._log(f'  [全局统筹] LLM 从 {total} 条候选中精选 {len(curated)} 条')
+                all_cases = curated
+            else:
+                self._log(f'  [全局统筹] 精选结果不可用，回退为按执行顺序截断前 {SMOKE_MAX_COUNT} 条')
+        # 全局排序 + 截断 + 重排执行序号
+        all_cases.sort(key=lambda t: t.get('execution_order') if isinstance(t.get('execution_order'), int) else 9999)
+        dropped = all_cases[SMOKE_MAX_COUNT:]
+        all_cases = all_cases[:SMOKE_MAX_COUNT]
+        kept_pages = {t.get('_source_page') for t in all_cases}
+        uncovered = sorted({t.get('_source_page') for t in dropped} - kept_pages - {None})
+        for idx, tc in enumerate(all_cases, 1):
+            tc['execution_order'] = idx
+        by_module = {}
+        for tc in all_cases:
+            m = str(tc.get('module') or '未分模块')
+            by_module[m] = by_module.get(m, 0) + 1
+        overview = {
+            'scope': '全需求链接',
+            'suggested_count': total,
+            'final_count': len(all_cases),
+            'total_smoke': len(all_cases),
+            'truncated': total > len(all_cases),
+            'by_module': [{'module': m, 'smoke_count': c} for m, c in by_module.items()],
+        }
+        if uncovered:
+            overview['uncovered_modules'] = uncovered
+        self.prototype.smoke_json = json.dumps(
+            {'smoke_overview': overview, 'smoke_testcases': all_cases}, ensure_ascii=False)
+        self.prototype.save(update_fields=['smoke_json'])
+        self._log(f'  [全局统筹] 全局冒烟清单已生成：候选 {total} 条 → 最终 {len(all_cases)} 条' +
+                  (f'，未覆盖画布：{"、".join(uncovered)}' if uncovered else ''))
 
     def record_smoke_decision(self, decision: str, reject_email: str = ''):
         self.prototype.stage4_decision = decision  # passed / rejected
