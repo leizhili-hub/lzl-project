@@ -1259,6 +1259,40 @@ def modao_smoke(request, pk):
     return Response({'detail': f'冒烟决策已记录：{decision}'})
 
 
+@api_view(['POST'])
+def modao_smoke_direct(request, pk):
+    """冒烟直通车：跳过 p1/p2/p3 完整用例流程，基于阶段1结构化摘要直接生成冒烟用例。
+
+    请求体：
+    - page_ids: [int]（可选）指定画布生成；不传则对全部选中画布批量生成
+    - analyzer_config_id / writer_config_id / embedder_config_id（可选，同其他阶段）
+
+    前置条件：目标画布已完成阶段1结构化（page_summary 非空）；
+    未结构化的画布会被跳过并在工作日志中说明。
+    产物写入 page_smoke_json（任务级运行时同步维护全局 smoke_json 合并视图），
+    不推进画布 current_stage —— 冒烟直通车是旁路产物，阶段标签仍反映真实流水线进度。
+    """
+    proto = get_object_or_404(ModaoPrototype, pk=pk)
+    page_ids = request.data.get('page_ids')
+    pages_qs = proto.pages.all()
+    if page_ids:
+        pages_qs = pages_qs.filter(id__in=page_ids)
+    has_struct = pages_qs.exclude(page_summary='').exclude(page_summary__isnull=True).exists()
+    if not has_struct:
+        return Response({'detail': '目标画布尚未完成阶段1结构化，请先运行结构化'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    a_id, w_id, e_id = (request.data.get('analyzer_config_id'),
+                        request.data.get('writer_config_id'),
+                        request.data.get('embedder_config_id'))
+
+    def job():
+        wf = _build_wf(proto, a_id, w_id, e_id, page_ids=page_ids)
+        wf.run_smoke_direct()
+
+    threading.Thread(target=_run_in_thread(proto, job), daemon=True).start()
+    return Response({'detail': '冒烟直通车已启动（基于结构化摘要直接生成冒烟用例）'})
+
+
 EDITABLE_FIELDS = {
     'requirement_summary', 'clarification_log', 'module_split',
     'risks_json', 'pci_json', 'final_testpoints_json',

@@ -48,6 +48,8 @@ P1_MODULE_SPLIT = 'p1_module_split'
 P2_TESTPOINT_GEN = 'p2_testpoint_gen'
 P3_CASE_GEN = 'p3_case_gen'
 P4_SMOKE_EXTRACT = 'p4_smoke_extract'
+# 冒烟直通车：不依赖 p3 已生成用例，直接基于阶段1结构化摘要编写冒烟用例
+P4_SMOKE_DIRECT = 'p4_smoke_direct'
 P5_RISK_IDENTIFY = 'p5_risk_identify'
 P6_PCI_IDENTIFY = 'p6_pci_identify'
 P7_MERGE_DEDUP = 'p7_merge_dedup'

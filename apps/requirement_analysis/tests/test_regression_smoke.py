@@ -62,3 +62,77 @@ class RegressionSmokeTests(SimpleTestCase):
         self.assertIn("微信与支付宝", joined)
         # 恰好只有 1 项被保留
         self.assertEqual(len(_answered), 1)
+
+
+class SmokePostProcessTests(SimpleTestCase):
+    """冒烟直通车后处理契约（_smoke_post_process）：
+
+    - 正向性过滤：UI适配/机型适配/异常类关键词命中即剔除
+    - id 去重
+    - SMOKE_MAX_COUNT（60）硬截断 + uncovered_modules 提示
+    - smoke_overview 元数据回填（suggested/final/truncated/filtered_negative）
+    """
+
+    def _wf(self):
+        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
+        wf = ModaoWorkflow.__new__(ModaoWorkflow)
+        wf._log = lambda *a, **k: None  # 绕过 _log 的数据库写入
+        return wf
+
+    def _case(self, i, **kw):
+        base = {'id': f'SMOKE-M-{i:03d}', 'module': kw.pop('module', '模块A'),
+                'title': f'正向用例{i}', 'test_steps': '1. 打开页面 2. 点击提交',
+                'pass_criteria': '提交成功', 'execution_order': i}
+        base.update(kw)
+        return base
+
+    def test_truncate_at_max_count(self):
+        from apps.requirement_analysis.modao_workflow import SMOKE_MAX_COUNT
+        cases = [self._case(i) for i in range(1, 61)]
+        # 超上限部分的独占模块，截断后应进入 uncovered_modules
+        cases += [self._case(i, module='溢出模块') for i in range(61, 71)]
+        out = self._wf()._smoke_post_process({'smoke_testcases': cases,
+                                              'smoke_overview': {'suggested_count': 70}})
+        ov = out['smoke_overview']
+        self.assertEqual(len(out['smoke_testcases']), SMOKE_MAX_COUNT)
+        self.assertEqual(ov['final_count'], SMOKE_MAX_COUNT)
+        self.assertTrue(ov['truncated'])
+        self.assertEqual(ov['suggested_count'], 70)
+        self.assertIn('溢出模块', ov.get('uncovered_modules', []))
+
+    def test_negative_keywords_filtered(self):
+        cases = [
+            self._case(1),
+            self._case(2, title='首页UI适配检查'),
+            self._case(3, title='各机型适配验证'),
+            self._case(4, test_steps='1. 断网后打开页面'),
+        ]
+        out = self._wf()._smoke_post_process({'smoke_testcases': cases})
+        ov = out['smoke_overview']
+        self.assertEqual(len(out['smoke_testcases']), 1)
+        self.assertEqual(ov['filtered_negative'], 3)
+        self.assertFalse(ov['truncated'])
+
+    def test_dedup_by_id(self):
+        cases = [self._case(1), self._case(1), self._case(2)]
+        out = self._wf()._smoke_post_process({'smoke_testcases': cases})
+        self.assertEqual(len(out['smoke_testcases']), 2)
+
+    def test_list_input_wrapped_and_metadata_backfilled(self):
+        out = self._wf()._smoke_post_process([self._case(1)])
+        self.assertIn('smoke_testcases', out)
+        ov = out['smoke_overview']
+        for k in ('suggested_count', 'final_count', 'truncated', 'filtered_negative'):
+            self.assertIn(k, ov)
+
+    def test_symbols_and_route_exist(self):
+        """结构守卫：直通车核心符号与路由不被误删。"""
+        from apps.requirement_analysis.modao_workflow import (
+            ModaoWorkflow, SMOKE_MAX_COUNT, SMOKE_NEGATIVE_KEYWORDS)
+        from apps.requirement_analysis import modao_views
+        self.assertTrue(hasattr(ModaoWorkflow, 'run_smoke_direct'))
+        self.assertTrue(hasattr(ModaoWorkflow, '_smoke_post_process'))
+        self.assertEqual(SMOKE_MAX_COUNT, 60)
+        self.assertIn('UI适配', SMOKE_NEGATIVE_KEYWORDS)
+        self.assertIn('机型适配', SMOKE_NEGATIVE_KEYWORDS)
+        self.assertTrue(hasattr(modao_views, 'modao_smoke_direct'))

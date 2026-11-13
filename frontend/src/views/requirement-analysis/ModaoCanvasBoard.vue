@@ -159,14 +159,21 @@
           </el-collapse>
 
           <div v-if="filteredSmoke.length" class="smoke-block">
-            <h4>冒烟用例</h4>
+            <h4>冒烟测试用例<span v-if="smokeMeta.has" class="smoke-meta">（共 {{ filteredSmoke.length }} 条<template v-if="smokeMeta.suggested"> / AI 建议 {{ smokeMeta.suggested }} 条</template>）</span></h4>
+            <el-alert v-if="smokeMeta.truncated" type="warning" :closable="false" show-icon
+              title="已达单画布冒烟条数上限 60 条，部分模块未覆盖" style="margin-bottom: 8px" />
             <el-table :data="filteredSmoke" size="small" border stripe max-height="360">
               <el-table-column type="index" width="48" />
-              <el-table-column prop="module" label="模块" width="160" />
-              <el-table-column label="用例标题" min-width="240">
+              <el-table-column label="用例标题" min-width="220">
                 <template #default="{ row }">{{ row.title || '未命名用例' }}</template>
               </el-table-column>
-              <el-table-column label="来源画布" width="200" show-overflow-tooltip>
+              <el-table-column label="测试步骤" min-width="260" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.steps }}</template>
+              </el-table-column>
+              <el-table-column label="预期结果" min-width="200" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.expected }}</template>
+              </el-table-column>
+              <el-table-column label="来源画布" width="160" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.sourceCanvas }}</template>
               </el-table-column>
             </el-table>
@@ -193,6 +200,7 @@
           <el-button size="small" :loading="busy" @click="runCanvasStage('clarify', focused)">🔍 澄清</el-button>
           <el-button size="small" :loading="busy" @click="runCanvasStage('design', focused)">📐 测试设计</el-button>
           <el-button size="small" type="primary" :loading="busy" @click="runCanvasStage('generate-cases', focused)">📋 生成用例</el-button>
+          <el-button size="small" type="warning" :loading="busy" @click="runCanvasStage('smoke-direct', focused)">🚀 生成冒烟测试</el-button>
         </div>
 
         <el-steps :active="focused.current_stage" align-center finish-status="success" class="detail-steps">
@@ -242,7 +250,7 @@
           :class="{ 'stage-current': focused.current_stage === 3 }"
           @saved="onArtifactSaved" />
 
-        <CanvasArtifactCard title="冒烟用例" icon="🔥" kind="json"
+        <CanvasArtifactCard title="冒烟测试用例" icon="🔥" kind="json"
           field="page_smoke_json" :raw="focused.page_smoke_json"
           :proto-id="protoId" :page-id="focused.id"
           :class="{ 'stage-current': focused.current_stage === 4 }"
@@ -330,14 +338,33 @@ export default {
         for (const tc of this.parseArr(p.page_smoke_json)) {
           const inner = tc.testcase || tc
           out.push({
-            module: tc.module || inner.module || '',
             title: inner.title || inner.name || inner.case_name || '',
+            steps: inner.test_steps || inner.steps || '',
+            expected: inner.pass_criteria || inner.expected || '',
             sourceCanvas: source,
             sourceCanvasId: p.id,
           })
         }
       }
       return out
+    },
+    smokeMeta() {
+      // 冒烟后处理元数据（suggested_count/final_count/truncated/filtered_negative），
+      // 供「冒烟测试用例」块标题展示「实际 M 条 / AI 建议 N 条」与截断告警。
+      let suggested = 0, truncated = false, has = false
+      for (const p of this.pages) {
+        if (this.caseFilter !== 'all' && p.id !== this.caseFilter) continue
+        try {
+          const v = JSON.parse(p.page_smoke_json || '{}')
+          const ov = v && v.smoke_overview
+          if (ov) {
+            has = true
+            suggested += Number(ov.suggested_count) || 0
+            truncated = truncated || !!ov.truncated
+          }
+        } catch (e) { /* 非对象结构（如旧数据为数组）跳过 */ }
+      }
+      return { has, suggested, truncated }
     },
     folderGroups() {
       const map = new Map()
@@ -524,7 +551,11 @@ export default {
       if (!s) return []
       try {
         const v = JSON.parse(s)
-        return Array.isArray(v) ? v : (v.data && Array.isArray(v.data) ? v.data : [])
+        if (Array.isArray(v)) return v
+        if (v.data && Array.isArray(v.data)) return v.data
+        // 冒烟产物为 {smoke_overview, smoke_testcases} 结构，取其用例数组
+        if (v.smoke_testcases && Array.isArray(v.smoke_testcases)) return v.smoke_testcases
+        return []
       } catch (e) {
         return []
       }
@@ -742,7 +773,7 @@ export default {
     },
     /** 画布级前置校验：③测试设计/④生成用例依赖①结构化摘要，缺失时给出明确提示 */
     async ensureRequirementReady(page, action) {
-      if (!['design', 'generate-cases'].includes(action)) return true
+      if (!['design', 'generate-cases', 'smoke-direct'].includes(action)) return true
       if (Array.isArray(page.id)) return true            // 批量运行：不逐个确认，直接放行
       if ((page.page_summary || '').trim()) return true  // 已有结构化摘要
       const hasInput = (page.page_clarification || '').trim()
@@ -776,7 +807,11 @@ export default {
           data: { page_ids: pageIds },
         })
         if (!Array.isArray(page.id)) {
-          this.$message.success(`已为画布「${this.canvasLabel(page)}」提交${this.stageMeta(page.current_stage, page.stage_status).label}的运行请求`)
+          const actionLabel = {
+            struct: '结构化', clarify: '澄清', design: '测试设计',
+            'generate-cases': '生成用例', 'smoke-direct': '生成冒烟测试',
+          }[action] || this.stageMeta(page.current_stage, page.stage_status).label
+          this.$message.success(`已为画布「${this.canvasLabel(page)}」提交【${actionLabel}】的运行请求`)
         }
         this.startPoll()
         // 返回成功标志：调用方（onFolderBatchAction）据此决定要不要提示"已提交"。
@@ -893,7 +928,9 @@ export default {
     margin-bottom: 12px;
     .cases-count { color: #606266; font-size: 13px; }
   }
-  .smoke-block { margin-top: 18px; h4 { margin: 0 0 8px; } }
+  .smoke-block { margin-top: 18px; h4 { margin: 0 0 8px; }
+    .smoke-meta { font-size: 13px; font-weight: normal; color: #909399; }
+  }
   .canvas-detail {
     .detail-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
     .detail-steps { margin: 12px 0 18px; }

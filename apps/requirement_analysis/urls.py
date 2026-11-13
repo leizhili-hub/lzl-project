@@ -27,7 +27,7 @@ from .modao_views import (
     modao_update_pages,
     modao_generate_cases, modao_approve_case_generation, modao_approve_pages,
     modao_adoption_diff, modao_backfill_kb,
-    modao_confirm, modao_smoke, modao_detail, modao_excel,     modao_edit,
+    modao_confirm, modao_smoke, modao_smoke_direct, modao_detail, modao_excel,     modao_edit,
     modao_page_edit, modao_ask, modao_adopt,
     modao_adopt_single,
     modao_log_viewer, modao_log_raw,
@@ -87,6 +87,7 @@ urlpatterns = [
     path('api/modao/<int:pk>/backfill-kb/', modao_backfill_kb, name='modao-backfill-kb'),
     path('api/modao/<int:pk>/confirm/', modao_confirm, name='modao-confirm'),
     path('api/modao/<int:pk>/smoke/', modao_smoke, name='modao-smoke'),
+    path('api/modao/<int:pk>/smoke-direct/', modao_smoke_direct, name='modao-smoke-direct'),
     path('api/modao/<int:pk>/edit/', modao_edit, name='modao-edit'),
     # 画布级产物人工编辑（A2-c：单个画布独立分支）
     path('api/modao/<int:pk>/pages/<int:page_id>/edit/', modao_page_edit, name='modao-page-edit'),
