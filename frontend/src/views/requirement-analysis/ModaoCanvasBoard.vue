@@ -140,6 +140,11 @@
             @click="runTaskSmokeDirect">🚀 生成冒烟测试</el-button>
         </div>
 
+        <el-alert v-if="smokeWaiting" type="info" :closable="false" show-icon
+          title="冒烟测试生成中，预计需要几分钟，完成后列表自动刷新"
+          description="正在逐个画布生成候选用例并做全局统筹（整个需求链接上限 60 条），期间可离开此页。"
+          style="margin-bottom: 12px" />
+
         <el-empty v-if="!filteredCases.length && !filteredSmoke.length" description="尚无任何用例产物" />
         <div v-else class="cases-wrap">
           <el-collapse v-model="caseGroups" accordion>
@@ -291,6 +296,10 @@ export default {
       // 一旦补拉过，后续轮询也必须用全量，避免把抽屉/用例集合刚拿到的大字段清掉。
       _fullLoaded: false,
       _fullLoading: false,
+      // 冒烟直通车生成中标记：后端是独立线程跑、不改变 proto.status，
+      // 前端靠 work_log 里「冒烟直通车完成」的出现判断结束，期间保持轮询并显示进度提示。
+      smokeWaiting: false,
+      _smokeDoneMark: 0,
     }
   },
   computed: {
@@ -354,7 +363,7 @@ export default {
       return null
     },
     allSmoke() {
-      const global = this.globalSmoke()
+      const global = this.globalSmoke
       if (global) return global
       const out = []
       for (const p of this.pages) {
@@ -375,7 +384,7 @@ export default {
     smokeMeta() {
       // 冒烟元数据（suggested_count/final_count/truncated），标题展示「实际 M 条 / AI 建议 N 条」与截断告警。
       // 有任务级全局清单时读全局 overview，否则聚合各画布 overview。
-      if (this.globalSmoke()) {
+      if (this.globalSmoke) {
         try {
           const ov = JSON.parse((this.proto && this.proto.smoke_json) || '{}').smoke_overview
           if (ov) {
@@ -633,6 +642,18 @@ export default {
           return p
         })
         if (this.isRunning) this.startPoll()
+        // 冒烟直通车是后台线程，proto.status 不变；靠 work_log 里的完成标记判断结束，
+        // 结束后停止轮询（原逻辑只在 isRunning 时 startPoll、从不 stop，页面会一直刷新）。
+        if (this.smokeWaiting) {
+          const doneCount = (this.proto.work_log || '').split('冒烟直通车完成').length - 1
+          if (doneCount > this._smokeDoneMark) {
+            this.smokeWaiting = false
+            this.stopPoll()
+            this.$message.success('冒烟测试已生成完成')
+          }
+        } else if (!this.isRunning) {
+          this.stopPoll()
+        }
       } catch (e) {
         this.$message.error('加载失败：' + (e.response?.data?.detail || e.message))
       } finally {
@@ -845,11 +866,14 @@ export default {
       }
       this.busy = true
       try {
+        // 记录提交前的完成标记数量，用于轮询时判断本次生成是否结束
+        this._smokeDoneMark = (this.proto?.work_log || '').split('冒烟直通车完成').length - 1
         await request({
           url: `${this.base()}/${this.protoId}/smoke-direct/`,
           method: 'post',
           data: {},
         })
+        this.smokeWaiting = true
         this.$message.success('已提交全局冒烟测试生成，完成后列表自动刷新')
         // 切到「用例集合」页签并补拉全量详情（冒烟产物 smoke_json 轻量模式不返回），
         // 这样生成进度和结果能直接展示，不用用户手动切页签。
