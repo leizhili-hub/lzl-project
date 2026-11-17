@@ -9,6 +9,7 @@
         <span v-if="proto" class="proto-title">{{ proto.title || ('原型 #' + protoId) }}</span>
         <el-button size="small" type="primary" plain @click="goToPipeline">📊 主流水线</el-button>
         <el-button size="small" type="success" plain @click="goToCaseMerge">🧪 用例集合</el-button>
+        <el-button size="small" type="warning" @click="runTaskSmokeDirect" :loading="busy">🚀 生成冒烟测试</el-button>
         <el-button size="small" @click="loadDetail" :loading="loading">刷新</el-button>
       </div>
     </div>
@@ -826,7 +827,8 @@ export default {
     async runTaskSmokeDirect() {
       // 任务级冒烟直通车：对整个需求链接生成一份全局冒烟清单（≤60 条，不落单画布产物）
       if (this.busy) return
-      const structPages = (this.pages || []).filter(p => (p.page_summary || '').trim())
+      // 注意：看板首屏是 light 模式，不含 page_summary，只能用 current_stage 判断结构化完成度
+      const structPages = (this.pages || []).filter(p => (p.current_stage || 0) >= 1)
       if (!structPages.length) {
         this.$message.warning('还没有画布完成结构化，请先运行「🔧 结构化」')
         return
@@ -849,6 +851,10 @@ export default {
           data: {},
         })
         this.$message.success('已提交全局冒烟测试生成，完成后列表自动刷新')
+        // 切到「用例集合」页签并补拉全量详情（冒烟产物 smoke_json 轻量模式不返回），
+        // 这样生成进度和结果能直接展示，不用用户手动切页签。
+        this.activeTab = 'cases'
+        this.ensureFullDetail()
         this.startPoll()
       } catch (e) {
         this.$message.error('提交失败：' + (e.response?.data?.detail || e.message))
