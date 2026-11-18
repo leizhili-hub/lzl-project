@@ -167,18 +167,36 @@
           </el-collapse>
 
           <div v-if="filteredSmoke.length" class="smoke-block">
-            <h4>冒烟测试用例<span v-if="smokeMeta.has" class="smoke-meta">（共 {{ filteredSmoke.length }} 条<template v-if="smokeMeta.suggested"> / AI 建议 {{ smokeMeta.suggested }} 条</template>）</span></h4>
+            <h4>冒烟测试用例<span v-if="smokeMeta.has" class="smoke-meta">（共 {{ filteredSmoke.length }} 条<template v-if="smokeMeta.suggested"> / AI 建议 {{ smokeMeta.suggested }} 条</template>）</span>
+              <el-tag v-if="smokeMeta.coverage" size="small" effect="plain" class="coverage-tag"
+                :type="smokeMeta.coverage.missing.length ? 'warning' : 'success'">
+                需求点覆盖 {{ smokeMeta.coverage.covered }}<template v-if="smokeMeta.coverage.total">/{{ smokeMeta.coverage.total }}</template>
+              </el-tag>
+            </h4>
+            <el-alert v-if="smokeMeta.coverage && smokeMeta.coverage.missing.length" type="warning"
+              :closable="false" show-icon class="coverage-alert"
+              :title="`${smokeMeta.coverage.missing.length} 个需求点未被冒烟覆盖，建议补充普通用例或人工确认`">
+              <div v-for="m in smokeMeta.coverage.missing.slice(0, 6)" :key="m.point_id" class="miss-item">
+                {{ m.point_id }}：{{ m.point_text }}
+              </div>
+              <div v-if="smokeMeta.coverage.missing.length > 6" class="miss-item">
+                …… 另有 {{ smokeMeta.coverage.missing.length - 6 }} 个
+              </div>
+            </el-alert>
             <el-alert v-if="smokeMeta.truncated" type="warning" :closable="false" show-icon
               title="已达冒烟条数上限 60 条，部分内容未覆盖" style="margin-bottom: 8px" />
             <el-table :data="filteredSmoke" size="small" border stripe max-height="360">
               <el-table-column type="index" width="48" />
-              <el-table-column label="用例标题" min-width="220">
-                <template #default="{ row }">{{ row.title || '未命名用例' }}</template>
+              <el-table-column label="用例标题" min-width="240">
+                <template #default="{ row }">
+                  <span>{{ row.title || '未命名用例' }}</span>
+                  <el-tag v-if="row.verifyPoint" size="small" type="info" effect="plain" class="vp-tag">{{ row.verifyPoint }}</el-tag>
+                </template>
               </el-table-column>
-              <el-table-column label="测试步骤" min-width="260" show-overflow-tooltip>
+              <el-table-column label="测试步骤" min-width="300" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.steps }}</template>
               </el-table-column>
-              <el-table-column label="预期结果" min-width="200" show-overflow-tooltip>
+              <el-table-column label="预期结果" min-width="220" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.expected }}</template>
               </el-table-column>
               <el-table-column label="来源画布" width="160" show-overflow-tooltip>
@@ -356,6 +374,7 @@ export default {
               expected: inner.pass_criteria || inner.expected || '',
               sourceCanvas: inner._source_page || '',
               sourceCanvasId: inner._source_pid || null,
+              verifyPoint: inner.verify_point && inner.verify_point !== 'MAIN_FLOW' ? inner.verify_point : '',
             }
           })
         }
@@ -376,23 +395,35 @@ export default {
             expected: inner.pass_criteria || inner.expected || '',
             sourceCanvas: source,
             sourceCanvasId: p.id,
+            verifyPoint: inner.verify_point && inner.verify_point !== 'MAIN_FLOW' ? inner.verify_point : '',
           })
         }
       }
       return out
     },
     smokeMeta() {
-      // 冒烟元数据（suggested_count/final_count/truncated），标题展示「实际 M 条 / AI 建议 N 条」与截断告警。
+      // 冒烟元数据：条数（suggested/truncated）+ 需求点覆盖（requirement_coverage）。
       // 有任务级全局清单时读全局 overview，否则聚合各画布 overview。
       if (this.globalSmoke) {
         try {
           const ov = JSON.parse((this.proto && this.proto.smoke_json) || '{}').smoke_overview
           if (ov) {
-            return { has: true, suggested: Number(ov.suggested_count) || 0, truncated: !!ov.truncated }
+            const c = ov.requirement_coverage
+            return {
+              has: true,
+              suggested: Number(ov.suggested_count) || 0,
+              truncated: !!ov.truncated,
+              coverage: c ? {
+                total: Number(c.total_points) || 0,
+                covered: Number(c.covered_points) || 0,
+                missing: Array.isArray(c.missing) ? c.missing : [],
+              } : null,
+            }
           }
         } catch (e) { /* 忽略，走画布级聚合 */ }
       }
       let suggested = 0, truncated = false, has = false
+      let covTotal = 0, covCovered = 0, missing = [], hasCov = false
       for (const p of this.pages) {
         if (this.caseFilter !== 'all' && p.id !== this.caseFilter) continue
         try {
@@ -402,10 +433,20 @@ export default {
             has = true
             suggested += Number(ov.suggested_count) || 0
             truncated = truncated || !!ov.truncated
+            const c = ov.requirement_coverage
+            if (c) {
+              hasCov = true
+              covTotal += Number(c.total_points) || 0
+              covCovered += Number(c.covered_points) || 0
+              if (Array.isArray(c.missing)) missing = missing.concat(c.missing)
+            }
           }
         } catch (e) { /* 非对象结构（如旧数据为数组）跳过 */ }
       }
-      return { has, suggested, truncated }
+      return {
+        has, suggested, truncated,
+        coverage: hasCov ? { total: covTotal, covered: covCovered, missing } : null,
+      }
     },
     folderGroups() {
       const map = new Map()
@@ -1024,6 +1065,10 @@ export default {
   }
   .smoke-block { margin-top: 18px; h4 { margin: 0 0 8px; }
     .smoke-meta { font-size: 13px; font-weight: normal; color: #909399; }
+    .coverage-tag { margin-left: 10px; font-weight: normal; }
+    .coverage-alert { margin-bottom: 8px; }
+    .miss-item { font-size: 12px; line-height: 1.7; color: #606266; }
+    .vp-tag { margin-left: 6px; }
   }
   .canvas-detail {
     .detail-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }

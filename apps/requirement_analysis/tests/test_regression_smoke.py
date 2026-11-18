@@ -150,6 +150,7 @@ class SmokeGlobalCurateTests(SimpleTestCase):
         from types import SimpleNamespace
         from apps.requirement_analysis.modao_workflow import ModaoWorkflow
         wf = ModaoWorkflow.__new__(ModaoWorkflow)
+        wf.analyzer_config = None  # 假 LLM 不读配置，但调用处会取该属性
         wf._log = lambda *a, **k: None
         proto = SimpleNamespace(smoke_json='', saved_fields=[])
         proto.save = lambda update_fields=None: proto.saved_fields.append(update_fields)
@@ -184,3 +185,162 @@ class SmokeGlobalCurateTests(SimpleTestCase):
         self.assertEqual(ov['suggested_count'], 70)
         self.assertEqual([t['execution_order'] for t in data['smoke_testcases']],
                          list(range(1, SMOKE_MAX_COUNT + 1)))
+
+
+class SmokeRequirementCoverageTests(SimpleTestCase):
+    """需求点覆盖校验契约（_parse_summary_points / _smoke_coverage / _smoke_gapfill）。
+
+    回归真实缺陷：任务 105 登录画布需求原文为「vivo 渠道引导前登录的，登录的是会员账号
+    不走引导，登录的非会员账号走引导」，但生成的 4 条冒烟全是「登录页入口可达」「获取验证码」
+    这类通用功能巡检，一条都没验证会员/非会员的分流行为。
+    """
+
+    SUMMARY = """
+modules:
+- name: 登录
+  key_features:
+  - id: M1-F001
+    text: 手机号验证码登录：输入手机号、验证码，点击获取验证码，点击登录
+    source_type: 原文明示
+  - id: M1-F004
+    text: vivo 渠道引导前登录时，登录的是会员账号不走引导
+    source_type: 批注明示
+  - id: M1-F005
+    text: vivo 渠道引导前登录时，登录的非会员账号走引导
+    source_type: 批注明示
+"""
+
+    # 105 任务实际生成的 4 条（泛化，未命中需求意图）
+    BAD_CASES = [
+        {'id': 'P15-SMOKE-DL-001', 'title': '登录页入口可达并展示手机号验证码登录核心元素',
+         'execution_order': 1,
+         'test_steps': '1. 启动 APP，进入登录页。\n2. 观察页面元素展示情况。',
+         'pass_criteria': '登录页正常展示手机号输入框、验证码输入框、获取验证码按钮、登录按钮'},
+        {'id': 'P15-SMOKE-DL-003', 'title': '点击获取验证码成功下发验证码',
+         'execution_order': 2,
+         'test_steps': '1. 输入手机号。\n2. 点击获取验证码。',
+         'pass_criteria': '验证码下发成功，按钮进入倒计时'},
+        {'id': 'P15-SMOKE-DL-008', 'title': '登录成功后登录态写入并跨页生效',
+         'execution_order': 3,
+         'test_steps': '1. 使用手机号与验证码完成登录。\n2. 进入个人中心查看账号信息。',
+         'pass_criteria': '个人中心展示当前登录账号信息，登录态跨页保持一致'},
+    ]
+
+    GOOD_CASE = {
+        'id': 'P15-SMOKE-DL-004',
+        'verify_point': 'M1-F004',
+        'execution_order': 4,
+        'title': 'vivo渠道会员账号登录后不展示引导，直接进入APP首页',
+        'test_steps': '1. 【前置数据】vivo 渠道 + 会员身份的账号，处于引导前登录时机\n'
+                      '2. 【操作】完成登录\n3. 【观察】查看登录后落地页',
+        'pass_criteria': '登录成功后不出现引导流程页，直接进入 APP 首页',
+    }
+
+    def _wf(self, llm=None):
+        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
+        wf = ModaoWorkflow.__new__(ModaoWorkflow)
+        wf.analyzer_config = None  # 假 LLM 不读配置，但 _llm 调用处会取该属性
+        logs = []
+        wf._log = lambda m='', *a, **k: logs.append(m)
+        wf._logs = logs
+        if llm is not None:
+            wf._llm = llm
+        return wf
+
+    def test_parse_summary_points(self):
+        wf = self._wf()
+        pts = wf._parse_summary_points(self.SUMMARY)
+        ids = [p['id'] for p in pts]
+        self.assertEqual(sorted(ids), ['M1-F001', 'M1-F004', 'M1-F005'])
+        # 批注明示（需求核心变更）排在前面
+        self.assertEqual(pts[0]['source_type'], '批注明示')
+
+    def test_generic_cases_do_not_cover_intent(self):
+        """泛化用例（入口/验证码/登录态）不应被判为覆盖分流需求点。"""
+        wf = self._wf()
+        pts = [p for p in wf._parse_summary_points(self.SUMMARY) if p['id'] == 'M1-F004']
+        covered, missing = wf._smoke_coverage(self.BAD_CASES, pts)
+        self.assertNotIn('M1-F004', covered)
+        self.assertEqual([p['id'] for p in missing], ['M1-F004'])
+
+    def test_intent_case_covers_point(self):
+        wf = self._wf()
+        pts = wf._parse_summary_points(self.SUMMARY)
+        cases = self.BAD_CASES + [self.GOOD_CASE]
+        covered, missing = wf._smoke_coverage(cases, pts)
+        self.assertIn('M1-F004', covered)
+        self.assertNotIn('M1-F004', [p['id'] for p in missing])
+        # 非会员那一侧仍然没有用例 → 必须被识别为漏点
+        self.assertIn('M1-F005', [p['id'] for p in missing])
+
+    def test_gapfill_merges_and_annotates(self):
+        """漏点触发补漏：补入用例数正确、执行顺序接续、覆盖率写入 overview。"""
+        import json as _json
+        gap_yaml = (
+            "smoke_testcases:\n"
+            "  - id: SMOKE-DL-901\n"
+            "    module: 登录\n"
+            "    verify_point: M1-F005\n"
+            "    title: vivo渠道非会员账号登录后正常展示引导流程\n"
+            "    type: 规则校验\n"
+            "    test_steps: |\n"
+            "      1. 【前置数据】vivo 渠道 + 非会员账号\n"
+            "      2. 【操作】完成登录\n"
+            "      3. 【观察】查看登录后页面\n"
+            "    pass_criteria: 登录后正常进入引导流程\n"
+            "    execution_order: 901\n"
+        )
+        calls = []
+
+        def fake_llm(cfg, prompt, **kw):
+            calls.append(prompt)
+            return '```yaml\n' + gap_yaml + '```'
+
+        wf = self._wf(llm=fake_llm)
+        pts = wf._parse_summary_points(self.SUMMARY)
+        smoke = {'smoke_overview': {}, 'smoke_testcases': self.BAD_CASES + [self.GOOD_CASE]}
+        n = wf._smoke_gapfill(smoke, pts, self.SUMMARY, page_name='登录')
+        self.assertEqual(n, 1)
+        self.assertEqual(len(smoke['smoke_testcases']), 5)
+        self.assertEqual(smoke['smoke_testcases'][-1]['verify_point'], 'M1-F005')
+        self.assertTrue(smoke['smoke_testcases'][-1]['_gapfilled'])
+        # 补漏用例执行顺序必须接在主生成之后，不能插队
+        self.assertGreater(smoke['smoke_testcases'][-1]['execution_order'], 4)
+        self.assertEqual(len(calls), 1)
+
+        wf._annotate_coverage(smoke, pts, gapfilled=n)
+        cov = smoke['smoke_overview']['requirement_coverage']
+        self.assertEqual(cov['total_points'], 3)
+        self.assertGreaterEqual(cov['covered_points'], 2)
+        self.assertEqual(cov['gapfilled'], 1)
+
+    def test_gapfill_llm_failure_does_not_break(self):
+        wf = self._wf(llm=lambda *a, **k: (_ for _ in ()).throw(RuntimeError('LLM 挂了')))
+        pts = [p for p in wf._parse_summary_points(self.SUMMARY) if p['id'] == 'M1-F004']
+        smoke = {'smoke_overview': {}, 'smoke_testcases': list(self.BAD_CASES)}
+        self.assertEqual(wf._smoke_gapfill(smoke, pts, self.SUMMARY), 0)
+        self.assertEqual(len(smoke['smoke_testcases']), 3)
+
+    def test_curate_restores_dropped_verify_point(self):
+        """全局精选把某个需求点的用例全剔掉时，后端必须补回一条且不被截断砍掉。"""
+        import json as _json
+        from types import SimpleNamespace
+        wf = self._wf()
+        proto = SimpleNamespace(smoke_json='', save=lambda update_fields=None: None)
+        wf.prototype = proto
+        # 候选必须超过 60 才会走 LLM 精选分支
+        cases = [{'id': f'P1-SMOKE-{i:03d}', 'title': f'通用用例{i}', 'module': 'M',
+                  'execution_order': i, '_source_page': 'P1 登录'} for i in range(1, 66)]
+        cases.append({'id': 'P1-SMOKE-999', 'title': 'vivo渠道会员账号登录后不走引导',
+                      'module': 'M', 'execution_order': 99, '_source_page': 'P1 登录',
+                      'verify_point': 'M1-F004'})
+        # 让精选结果故意丢掉 F004 那条（只挑前 60 条通用用例）
+        lines = ['picked_ids:'] + [f'  - P1-SMOKE-{i:03d}' for i in range(1, 61)]
+        picked = chr(10).join(lines)
+        wf._llm = lambda cfg, prompt, **kw: '```yaml\n' + picked + '\n```'
+        wf._curate_global_smoke(cases)
+        data = _json.loads(proto.smoke_json)
+        ids = [t['id'] for t in data['smoke_testcases']]
+        self.assertIn('P1-SMOKE-999', ids)
+        self.assertEqual(len(ids), 60)
+        self.assertEqual(data['smoke_overview']['requirement_coverage']['covered_ids'], ['M1-F004'])

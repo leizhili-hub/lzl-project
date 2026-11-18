@@ -21,6 +21,7 @@ _INPUT_KEYS = {
     'generated_testcases_json', 'smoke_testcases_json', 'final_testpoints_json', 'stage2_issues',
     'converged_conclusions', 'expected_module_list', 'module_skeleton', 'focus_instruction',
     'c3_precheck', 'smoke_max_count',
+    'missing_points_yaml', 'existing_cases_summary',
 }
 
 
@@ -52,6 +53,8 @@ P4_SMOKE_EXTRACT = 'p4_smoke_extract'
 P4_SMOKE_DIRECT = 'p4_smoke_direct'
 # 冒烟直通车·任务级：跨画布候选超上限时的全局精选
 P4_SMOKE_CURATE = 'p4_smoke_curate'
+# 冒烟直通车·补漏：需求点覆盖校验发现漏点后补生成
+P4_SMOKE_GAPFILL = 'p4_smoke_gapfill'
 P5_RISK_IDENTIFY = 'p5_risk_identify'
 P6_PCI_IDENTIFY = 'p6_pci_identify'
 P7_MERGE_DEDUP = 'p7_merge_dedup'
