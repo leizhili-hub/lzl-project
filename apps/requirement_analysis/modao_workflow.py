@@ -49,9 +49,23 @@ SMOKE_MAX_COUNT = 60
 # 用户指定：UI适配、机型适配；其余为保证「主流程正向 + 关键分支取正向面」口径的异常类词
 SMOKE_NEGATIVE_KEYWORDS = [
     'UI适配', 'ui适配', '机型适配', '兼容性', '分辨率',
-    '无权限', '断网', '弱网', '为空', '非法', '超时', '异常',
+    '无权限', '断网', '弱网', '为空', '非法', '超时',
     '失败', '错误提示', '边界值', '超长', '性能',
+    # '异常' 单字面太容易误伤：「动效正常播放」「无异常」都会命中，
+    # 改用更具体的异常场景表述
+    '异常场景', '异常提示', '异常处理', '异常分支',
 ]
+# 本次需求变更语义词：只有含这些词的需求点才算「本次变更」，才要求冒烟覆盖。
+# 用户口径（2026-11-18）：冒烟只验证本次需求改动的功能，产品既有逻辑不写。
+# 例：「会员账号不走引导」含"不走"→ 变更点；「非会员账号走引导」不含 → 既有逻辑，不写。
+# 注意：不要放"支持""默认""调整"这类宽泛词——实测「支持从登录页返回一键登录」
+# 是既有功能描述，被误判为变更点后白补了一条用例。
+SMOKE_CHANGE_KEYWORDS = [
+    '新增', '改为', '调整为', '不再', '不走', '不展示', '不出现', '不进入',
+    '去掉', '移除', '替换为', '统一为', '取消', '合并',
+]
+# 单画布补漏条数上限：避免为凑覆盖率把条数撑爆（用户要求一个功能一条链路）
+SMOKE_GAPFILL_MAX_PER_PAGE = 2
 
 
 # ---------- 阶段耗时埋点（写文件，不依赖 Django 日志配置）----------
@@ -4671,16 +4685,32 @@ class ModaoWorkflow:
                         'text': text,
                         'source_type': str(f.get('source_type') or ''),
                         'module': mname,
+                        # 是否本次需求变更点：由文本里的变更语义决定，
+                        # 不看 source_type（批注明示也可能是对既有行为的复述）
+                        'is_change': any(k in text for k in SMOKE_CHANGE_KEYWORDS),
                     })
         if not points:
             # 兜底：YAML 结构异常时用正则抓 id/text 对
             txt = page_summary or ''
             for m in re.finditer(r'-\s*id:\s*([A-Za-z0-9_\-]+-F\d+)\s*\n\s*text:\s*(.+)', txt):
-                points.append({'id': m.group(1).strip(), 'text': m.group(2).strip(),
-                               'source_type': '', 'module': ''})
+                t = m.group(2).strip()
+                points.append({'id': m.group(1).strip(), 'text': t, 'source_type': '',
+                               'module': '', 'is_change': any(k in t for k in SMOKE_CHANGE_KEYWORDS)})
         # 批注明示类（需求核心变更）优先，便于日志与补漏按优先级处理
         points.sort(key=lambda p: 0 if '批注' in p['source_type'] else 1)
         return points
+
+    def _change_points(self, points):
+        """筛出「本次需求变更点」——冒烟只需要覆盖这些。
+
+        回退策略：一个变更点都没有时（摘要全是描述性文字），
+        退化为批注明示点；仍没有则取前 3 个点，避免完全失去校验。
+        """
+        changes = [p for p in (points or []) if p.get('is_change')]
+        if changes:
+            return changes
+        annotated = [p for p in (points or []) if '批注' in (p.get('source_type') or '')]
+        return annotated or (points or [])[:3]
 
     def _point_keywords(self, text):
         """把需求点文本切成可用于软匹配的特征片段。
@@ -4767,13 +4797,18 @@ class ModaoWorkflow:
     def _smoke_gapfill(self, smoke_json, points, page_summary, page_name=''):
         """需求点漏覆盖时的补漏：调一次 LLM 只为漏点补用例（每画布最多 1 轮）。
 
+        只补「本次需求变更点」（既有逻辑不补），且每画布最多补
+        SMOKE_GAPFILL_MAX_PER_PAGE 条——用户要求一个功能只留一条链路，
+        不能为了凑覆盖率把条数撑爆。
         返回补入的用例数；LLM 失败或无需补漏时返回 0（不阻断主流程）。
         """
         cases = smoke_json.get('smoke_testcases') or []
-        _, missing = self._smoke_coverage(cases, points)
+        change_points = self._change_points(points)
+        _, missing = self._smoke_coverage(cases, change_points)
         if not missing:
             return 0
-        self._log(f'  [补漏] {page_name} 有 {len(missing)} 个需求点未覆盖，触发一次补生成...')
+        missing = missing[:SMOKE_GAPFILL_MAX_PER_PAGE]
+        self._log(f'  [补漏] {page_name} 有 {len(missing)} 个变更点未覆盖，触发一次补生成...')
         miss_yaml = '\n'.join(
             f"- point_id: {p['id']}\n  point_text: {p['text']}\n  module: {p['module'] or '未指定'}"
             f"\n  source_type: {p['source_type'] or '未标注'}" for p in missing)
@@ -4788,6 +4823,7 @@ class ModaoWorkflow:
             if isinstance(extra, list):
                 extra = {'smoke_testcases': extra}
             new_cases = [tc for tc in (extra.get('smoke_testcases') or []) if isinstance(tc, dict)]
+            new_cases = new_cases[:SMOKE_GAPFILL_MAX_PER_PAGE]
             if not new_cases:
                 self._log('  [补漏] 补生成未返回用例')
                 return 0
@@ -4869,6 +4905,38 @@ class ModaoWorkflow:
                       (f'，超上限截断，未覆盖模块：{"、".join(uncovered)}' if truncated else '') + '）')
         return smoke_json
 
+    def _smoke_prune_existing(self, smoke_json, points, page_name=''):
+        """剔除「验证本次需求未涉及的既有逻辑」的用例（硬性兜底）。
+
+        用户口径（2026-11-18）：冒烟只验证本次需求变更，产品既有能力不写。
+        AI 即使被提示也常顺带写上既有功能（如登录页的通用登录成功、非会员走引导、
+        返回一键登录），所以这里按 verify_point 绑定关系强制过滤：
+        - verify_point 命中变更点 → 保留
+        - verify_point 为 MAIN_FLOW / 空 → 保留（主链路串联）
+        - verify_point 指向既有逻辑点 → 剔除
+        """
+        change_ids = {p['id'] for p in self._change_points(points)}
+        cases = smoke_json.get('smoke_testcases') or []
+        kept, dropped = [], []
+        for tc in cases:
+            if not isinstance(tc, dict):
+                continue
+            vp = str(tc.get('verify_point') or '').strip()
+            if vp and vp != 'MAIN_FLOW' and vp not in change_ids:
+                dropped.append(tc)
+            else:
+                kept.append(tc)
+        if dropped:
+            self._log(f'  [冒烟过滤] {page_name}：剔除 {len(dropped)} 条验证既有逻辑的用例'
+                      f'（{"、".join(str(t.get("title"))[:24] for t in dropped[:3])}）')
+            ov = smoke_json.get('smoke_overview') or {}
+            ov['pruned_existing'] = len(dropped)
+            ov['final_count'] = len(kept)
+            ov['total_smoke'] = len(kept)
+            smoke_json['smoke_overview'] = ov
+            smoke_json['smoke_testcases'] = kept
+        return smoke_json
+
     @_timed_stage('冒烟直通车')
     def run_smoke_direct(self):
         """冒烟直通车：跳过 p1/p2/p3 完整用例流程，直接基于阶段1结构化摘要生成冒烟用例。
@@ -4885,6 +4953,16 @@ class ModaoWorkflow:
         if not pages:
             self._log('冒烟直通车：没有可处理的画布，中止')
             return {'generated': 0}
+        if task_level:
+            # 覆盖式更新：任务级每次重新生成前清空历史遗留的单画布冒烟产物，
+            # 避免新旧数据混在一起（用户要求：重新生成直接覆盖，能对比出差异）
+            try:
+                cleared = self.prototype.pages.filter(
+                    page_smoke_json__isnull=False).exclude(page_smoke_json='').update(page_smoke_json='')
+                if cleared:
+                    self._log(f'冒烟直通车：已清空 {cleared} 个画布的历史冒烟产物（覆盖式更新）')
+            except Exception as e:
+                logger.warning('[run_smoke_direct] 清理历史单画布冒烟产物失败: %s', e)
         self._log(f'开始冒烟直通车生成（{len(pages)} 个画布，' +
                   (f'全局限额 {SMOKE_MAX_COUNT} 条' if task_level else f'上限 {SMOKE_MAX_COUNT} 条/画布') + '）...')
         generated, skipped, all_cases = 0, [], []
@@ -4903,15 +4981,18 @@ class ModaoWorkflow:
             out = self._llm(self.analyzer_config, prompt, max_tokens=8000, temperature=0)
             smoke_json = _parse_yaml(_extract_block(out, 'yaml')) or {}
             smoke_json = self._smoke_post_process(smoke_json, page_name=p.page_name)
-            # 需求点覆盖校验 + 自动补漏（每画布最多 1 轮，防漏掉核心变更点）
+            # 需求点覆盖校验 + 自动补漏（只针对本次变更点，每画布最多 1 轮）
             points = self._parse_summary_points(p.page_summary)
+            change_points = self._change_points(points)
             gapfilled = 0
-            if points:
+            if change_points:
+                # 先剔除 AI 顺带写上的既有逻辑用例，再针对变更点补漏
+                smoke_json = self._smoke_prune_existing(smoke_json, points, page_name=p.page_name)
                 gapfilled = self._smoke_gapfill(smoke_json, points, p.page_summary, page_name=p.page_name)
                 if gapfilled:
                     smoke_json = self._smoke_post_process(smoke_json, page_name=p.page_name)
-                self._annotate_coverage(smoke_json, points, gapfilled=gapfilled)
-                self._log(f'  [覆盖校验] {p.page_name}：需求点 {len(points)} 个，'
+                self._annotate_coverage(smoke_json, change_points, gapfilled=gapfilled)
+                self._log(f'  [覆盖校验] {p.page_name}：变更点 {len(change_points)} 个，'
                           f'覆盖 {smoke_json["smoke_overview"]["requirement_coverage"]["covered_points"]} 个'
                           + (f'（补漏 {gapfilled} 条）' if gapfilled else ''))
             cases = smoke_json.get('smoke_testcases') or []
@@ -4919,10 +5000,10 @@ class ModaoWorkflow:
                 # 任务级：候选只留内存；id / verify_point 都加 P{页码} 前缀。
                 # 各画布的需求点编号各自从 M1-F001 起编，不加前缀会在全局统计时
                 # 被当成同一个点（覆盖率显示 8/108 的根因），也会让精选的需求点保护失效。
-                if points:
-                    ranked_points = [{**pt, 'id': f'P{p.page_no}-{pt["id"]}'} for pt in points]
+                if change_points:
+                    ranked_points = [{**pt, 'id': f'P{p.page_no}-{pt["id"]}'} for pt in change_points]
                     all_points.extend(ranked_points)
-                    _, miss = self._smoke_coverage(cases, points)
+                    _, miss = self._smoke_coverage(cases, change_points)
                     all_missing.extend({
                         'point_id': f'P{p.page_no}-{m["id"]}', 'point_text': m['text'][:120],
                         'page': f'P{p.page_no} {p.page_name}',
@@ -4991,24 +5072,49 @@ class ModaoWorkflow:
         # 截断前的覆盖情况：代表生成能力上限（候选阶段是否覆盖了所有需求点）
         covered_before, missing_before = self._smoke_coverage(all_cases, points) if points else ({}, [])
         if total > SMOKE_MAX_COUNT:
-            compact = [{'id': tc.get('id'), 'source': tc.get('_source_page'),
-                        'module': tc.get('module'), 'title': tc.get('title'),
-                        'type': tc.get('type'), 'verify_point': tc.get('verify_point')}
-                       for tc in all_cases]
-            prompt = render_prompt(P4_SMOKE_CURATE,
-                                   smoke_testcases_json=json.dumps(compact, ensure_ascii=False),
-                                   smoke_max_count=SMOKE_MAX_COUNT)
+            # 最多两轮精选：AI 可能一次压不到 60（实测 146 → 131），
+            # 第二轮把第一轮结果当候选再压一次，仍超时才交给均衡截断兜底。
+            candidates = all_cases
             curated = []
-            try:
-                out = self._llm(self.analyzer_config, prompt, max_tokens=2000, temperature=0)
-                picked = _parse_yaml(_extract_block(out, 'yaml')) or {}
-                picked_ids = [str(x) for x in (picked.get('picked_ids') or [])] if isinstance(picked, dict) else []
-                by_id = {}
-                for tc in all_cases:
-                    by_id.setdefault(str(tc.get('id')), tc)
-                curated = [by_id[i] for i in picked_ids if i in by_id]
-            except Exception as e:
-                logger.warning('[冒烟直通车] 全局精选 LLM 调用失败，回退按序截断: %s', e)
+            for round_idx in range(2):
+                if len(candidates) <= SMOKE_MAX_COUNT:
+                    break
+                compact = [{'id': tc.get('id'), 'source': tc.get('_source_page'),
+                            'module': tc.get('module'), 'title': tc.get('title'),
+                            'type': tc.get('type'), 'verify_point': tc.get('verify_point')}
+                           for tc in candidates]
+                prompt = render_prompt(P4_SMOKE_CURATE,
+                                       smoke_testcases_json=json.dumps(compact, ensure_ascii=False),
+                                       smoke_max_count=SMOKE_MAX_COUNT)
+                try:
+                    out = self._llm(self.analyzer_config, prompt, max_tokens=3000, temperature=0)
+                    picked = _parse_yaml(_extract_block(out, 'yaml')) or {}
+                    picked_ids = [str(x) for x in (picked.get('picked_ids') or [])] if isinstance(picked, dict) else []
+                    declared = 0
+                    if isinstance(picked, dict):
+                        try:
+                            declared = int(picked.get('picked_count') or 0)
+                        except (TypeError, ValueError):
+                            declared = 0
+                    by_id = {}
+                    for tc in candidates:
+                        by_id.setdefault(str(tc.get('id')), tc)
+                    got = [by_id[i] for i in picked_ids if i in by_id]
+                    self._log(f'  [全局统筹] 第 {round_idx + 1} 轮精选：{len(candidates)} → {len(got)} 条'
+                              + (f'（AI 自报 {declared} 条）' if declared else ''))
+                    if not got:
+                        curated = []
+                        break
+                    curated = got
+                    if len(got) <= SMOKE_MAX_COUNT:
+                        break
+                    candidates = got          # 还超上限 → 用第一轮结果再压一轮
+                except Exception as e:
+                    logger.warning('[冒烟直通车] 第 %s 轮全局精选失败: %s', round_idx + 1, e)
+                    curated = []
+                    break
+            if curated and len(curated) > SMOKE_MAX_COUNT:
+                self._log(f'  [全局统筹] 两轮精选后仍有 {len(curated)} 条，交给按画布均衡截断')
             if curated:
                 # 需求点保护：某 verify_point 在候选里有、精选后被全剔，补回执行序最靠前的一条，
                 # 避免 AI 精选时把「唯一验证某规则点」的用例优化掉

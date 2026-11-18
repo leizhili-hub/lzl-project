@@ -280,14 +280,14 @@ modules:
             "smoke_testcases:\n"
             "  - id: SMOKE-DL-901\n"
             "    module: 登录\n"
-            "    verify_point: M1-F005\n"
-            "    title: vivo渠道非会员账号登录后正常展示引导流程\n"
-            "    type: 规则校验\n"
+            "    verify_point: M1-F004\n"
+            "    title: vivo渠道会员账号登录后不展示引导，直接进入APP首页\n"
+            "    type: 交互逻辑\n"
             "    test_steps: |\n"
-            "      1. 【前置数据】vivo 渠道 + 非会员账号\n"
+            "      1. 【前置数据】vivo 渠道 + 会员账号\n"
             "      2. 【操作】完成登录\n"
-            "      3. 【观察】查看登录后页面\n"
-            "    pass_criteria: 登录后正常进入引导流程\n"
+            "      3. 【观察】查看登录后落地页\n"
+            "    pass_criteria: 不出现引导流程，直接进入 APP 首页\n"
             "    execution_order: 901\n"
         )
         calls = []
@@ -298,20 +298,25 @@ modules:
 
         wf = self._wf(llm=fake_llm)
         pts = wf._parse_summary_points(self.SUMMARY)
-        smoke = {'smoke_overview': {}, 'smoke_testcases': self.BAD_CASES + [self.GOOD_CASE]}
+        change = wf._change_points(pts)
+        # 只有 M1-F004 含变更语义（"不走"）；M1-F005「非会员走引导」是既有逻辑，不算变更点
+        self.assertEqual([p['id'] for p in change], ['M1-F004'])
+        # F004 未被覆盖（只有 F004 是变更点）→ 触发补漏
+        smoke = {'smoke_overview': {}, 'smoke_testcases': list(self.BAD_CASES)}
         n = wf._smoke_gapfill(smoke, pts, self.SUMMARY, page_name='登录')
         self.assertEqual(n, 1)
-        self.assertEqual(len(smoke['smoke_testcases']), 5)
-        self.assertEqual(smoke['smoke_testcases'][-1]['verify_point'], 'M1-F005')
+        self.assertEqual(len(smoke['smoke_testcases']), 4)
+        self.assertEqual(smoke['smoke_testcases'][-1]['verify_point'], 'M1-F004')
         self.assertTrue(smoke['smoke_testcases'][-1]['_gapfilled'])
         # 补漏用例执行顺序必须接在主生成之后，不能插队
-        self.assertGreater(smoke['smoke_testcases'][-1]['execution_order'], 4)
+        self.assertGreater(smoke['smoke_testcases'][-1]['execution_order'], 3)
         self.assertEqual(len(calls), 1)
 
-        wf._annotate_coverage(smoke, pts, gapfilled=n)
+        wf._annotate_coverage(smoke, change, gapfilled=n)
         cov = smoke['smoke_overview']['requirement_coverage']
-        self.assertEqual(cov['total_points'], 3)
-        self.assertGreaterEqual(cov['covered_points'], 2)
+        # 覆盖率分母只算本次变更点，既有逻辑不计入
+        self.assertEqual(cov['total_points'], 1)
+        self.assertEqual(cov['covered_points'], 1)
         self.assertEqual(cov['gapfilled'], 1)
 
     def test_gapfill_llm_failure_does_not_break(self):
@@ -402,3 +407,76 @@ class SmokeGlobalBalanceTests(SimpleTestCase):
         self.assertEqual(cov['total_points'], 2)
         self.assertIn('kept_points', cov)
         self.assertFalse(ov['truncated'])
+
+
+class SmokeCurateRoundsTests(SimpleTestCase):
+    """全局精选必须严格压到上限：AI 第一轮压不达标时自动再压一轮。"""
+
+    def test_two_rounds_when_first_over_limit(self):
+        import json as _json
+        from types import SimpleNamespace
+        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
+        wf = ModaoWorkflow.__new__(ModaoWorkflow)
+        logs = []
+        wf._log = lambda m='', *a, **k: logs.append(str(m))
+        proto = SimpleNamespace(smoke_json='', save=lambda update_fields=None: None)
+        wf.prototype = proto
+        wf.analyzer_config = None      # _llm 被替换成 fake，配置不参与逻辑
+        cases = [{'id': f'P1-SMOKE-{i:03d}', 'title': f'用例{i}', 'module': 'M',
+                  'execution_order': i, '_source_page': 'P1 画布'} for i in range(1, 101)]
+        calls = []
+
+        def fake_llm(cfg, prompt, **kw):
+            calls.append(prompt)
+            ids = ([f'P1-SMOKE-{i:03d}' for i in range(1, 62)] if len(calls) == 1
+                   else [f'P1-SMOKE-{i:03d}' for i in range(1, 41)])
+            body = ''.join('  - ' + i + chr(10) for i in ids)
+            return '```yaml' + chr(10) + 'picked_count: ' + str(len(ids)) + chr(10) + 'picked_ids:' + chr(10) + body + '```'
+
+        wf._llm = fake_llm
+        wf._curate_global_smoke(cases)
+        data = _json.loads(proto.smoke_json)
+        self.assertEqual(len(data['smoke_testcases']), 40)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any('第 2 轮精选' in l for l in logs))
+
+
+class SmokePruneExistingTests(SimpleTestCase):
+    """既有逻辑过滤：只保留本次变更点的用例 + 主链路串联。
+
+    回归真实问题：登录画布本次只改「会员不走引导」，AI 仍生成
+    「手机号验证码登录成功」「非会员走引导」「返回一键登录」三条既有逻辑用例。
+    """
+
+    def test_prune_keeps_only_change_points_and_main_flow(self):
+        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
+        wf = ModaoWorkflow.__new__(ModaoWorkflow)
+        wf._log = lambda *a, **k: None
+        points = [
+            {'id': 'M1-F001', 'text': '手机号验证码登录：输入手机号验证码点击登录', 'is_change': False},
+            {'id': 'M1-F004', 'text': 'vivo 渠道会员账号不走引导', 'is_change': True},
+            {'id': 'M1-F005', 'text': 'vivo 渠道非会员账号走引导', 'is_change': False},
+        ]
+        cases = [
+            {'id': 'A', 'title': '登录成功', 'verify_point': 'M1-F001'},
+            {'id': 'B', 'title': '会员不走引导', 'verify_point': 'M1-F004'},
+            {'id': 'C', 'title': '非会员走引导', 'verify_point': 'M1-F005'},
+            {'id': 'D', 'title': '主链路串联', 'verify_point': 'MAIN_FLOW'},
+            {'id': 'E', 'title': '无绑定用例'},
+        ]
+        out = wf._smoke_prune_existing(
+            {'smoke_overview': {}, 'smoke_testcases': cases}, points, page_name='登录')
+        self.assertEqual([c['id'] for c in out['smoke_testcases']], ['B', 'D', 'E'])
+        self.assertEqual(out['smoke_overview']['pruned_existing'], 2)
+        self.assertEqual(out['smoke_overview']['final_count'], 3)
+
+    def test_no_prune_when_all_change(self):
+        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
+        wf = ModaoWorkflow.__new__(ModaoWorkflow)
+        wf._log = lambda *a, **k: None
+        points = [{'id': 'M1-F004', 'text': '会员账号不走引导', 'is_change': True}]
+        cases = [{'id': 'B', 'verify_point': 'M1-F004'}]
+        out = wf._smoke_prune_existing(
+            {'smoke_overview': {}, 'smoke_testcases': cases}, points)
+        self.assertEqual(len(out['smoke_testcases']), 1)
+        self.assertNotIn('pruned_existing', out['smoke_overview'])

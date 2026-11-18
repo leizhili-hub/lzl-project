@@ -176,7 +176,7 @@
               <span v-if="smokeMeta.generatedAt" class="smoke-time">生成于 {{ smokeMeta.generatedAt }}</span>
               <el-tag v-if="smokeMeta.coverage" size="small" effect="plain" class="coverage-tag"
                 :type="smokeMeta.coverage.missing.length ? 'warning' : 'success'">
-                生成阶段覆盖 {{ smokeMeta.coverage.covered }}<template v-if="smokeMeta.coverage.total">/{{ smokeMeta.coverage.total }}</template>
+                本次变更点覆盖 {{ smokeMeta.coverage.covered }}<template v-if="smokeMeta.coverage.total">/{{ smokeMeta.coverage.total }}</template>
               </el-tag>
               <el-tag v-if="smokeMeta.coverage && smokeMeta.coverage.kept" size="small" type="info"
                 effect="plain" class="coverage-tag">
