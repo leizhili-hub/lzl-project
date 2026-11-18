@@ -656,3 +656,250 @@ class SmokeLinkStyleTests(SimpleTestCase):
              'title': '点击分享详情页的【保存图片】', 'pass_criteria': '保存成功，相册可见'},
         ]
         self.assertEqual(len(self._wf()._smoke_dedup_similar(cases)), 2)
+
+
+class SmokeCrossPageDedupTests(SimpleTestCase):
+    """用户 2026-11-18 规整：跨画布「同一件事」只留一条 + 纯文案校选不写。
+
+    回归 105 清单 40 条里的真实问题：
+    - #17「查看列表最下方的免责文案」是纯文案校选；
+    - #3/#28 都在验糖果换算、#6/#30 都在写保存成果图到相册、
+      #13/#16 都在写列表进详情页、#19/#24 都在写未获取贴纸详情。
+    纯文本相似度识别不了 #3/#28（只有 0.25），所以去重决策交给精选 AI，
+    但删除动作由后端按 drop_ids 强制执行，且被删用例不许被保护逻辑补回。
+    """
+
+    def _wf(self):
+        from types import SimpleNamespace
+        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
+        wf = ModaoWorkflow.__new__(ModaoWorkflow)
+        wf._log = lambda *a, **k: None
+        proto = SimpleNamespace(smoke_json='', save=lambda update_fields=None: None)
+        wf.prototype = proto
+        wf._proto = proto
+        wf.analyzer_config = None  # _llm 调用处会取该属性，缺失会让精选走回退分支
+        return wf
+
+    # ---------- 纯文案校选 ----------
+    def test_pure_text_case_dropped(self):
+        cases = [
+            {'id': 'A', 'title': '查看列表最下方的免责文案',
+             'pass_criteria': '列表最下方展示文案「动作次数根据训练时长估算，仅供参考」',
+             'execution_order': 1, '_source_page': 'P4 全部动作'},
+            {'id': 'B', 'title': '点击详情页的【全部动作】',
+             'pass_criteria': '跳转进入全部动作列表页，列表正常加载',
+             'execution_order': 2, '_source_page': 'P3 详情页'},
+        ]
+        kept, banned = self._wf()._smoke_drop_text_only(cases)
+        self.assertEqual([c['id'] for c in kept], ['B'])
+        self.assertEqual(banned, {'A'})
+
+    def test_text_case_with_business_result_kept(self):
+        """预期里有业务结果词（进入/相册/数据）的说明是链路用例，不能误删。"""
+        cases = [
+            {'id': 'A', 'title': '解锁新贴纸后进入分享页核对分享卡片内容',
+             'pass_criteria': '进入分享页，卡片展示固定文案「恭喜！解锁了新的贴纸！」、贴纸名称、用户头像',
+             '_source_page': 'P7 分享贴纸'},
+            {'id': 'B', 'title': '查看贴纸册的说明文字',
+             'pass_criteria': '展示说明文字，并进入贴纸详情页，数据正常加载',
+             '_source_page': 'P5 贴纸册'},
+        ]
+        kept, banned = self._wf()._smoke_drop_text_only(cases)
+        self.assertEqual([c['id'] for c in kept], ['A', 'B'],
+                         '含「进入/数据」的链路用例不能被当成纯文案删掉')
+        self.assertEqual(banned, set())
+
+    # ---------- drop_ids 强制执行 ----------
+    def _curate_cases(self):
+        cases = [{'id': f'P1-SMOKE-{i:03d}', 'title': f'通用用例{i}', 'module': 'M',
+                  'execution_order': i, '_source_page': 'P1 登录'} for i in range(1, 36)]
+        # P8 给 3 条：模拟「同画布有多条、只合并其中 1 条」的真实场景。
+        # 只留 1 条会撞上「不许删空画布」保护，就测不到 drop_ids 本身了。
+        cases.append({'id': 'P8-CASE-001', 'title': '查看累计燃烧模块数据',
+                      'module': '健身成果分享', 'execution_order': 90,
+                      '_source_page': 'P8 分享健身成果'})
+        cases.append({'id': 'P8-CASE-002', 'title': '查看累计动作模块数据',
+                      'module': '健身成果分享', 'execution_order': 91,
+                      '_source_page': 'P8 分享健身成果'})
+        cases.append({'id': 'P8-DUP-001', 'title': '点击分享面板的【保存图片】',
+                      'module': '健身成果分享', 'execution_order': 99,
+                      '_source_page': 'P8 分享健身成果', 'verify_point': 'P8-M1-F007'})
+        return cases
+
+    def test_curate_forces_drop_ids_even_if_picked(self):
+        """AI 把重复用例也写进 picked_ids 时，后端仍按 drop_ids 强制剔除。"""
+        import json as _json
+        from apps.requirement_analysis.modao_workflow import SMOKE_TARGET_COUNT
+        wf = self._wf()
+        cases = self._curate_cases()
+        picked = [f'P1-SMOKE-{i:03d}' for i in range(1, 31)] \
+                 + ['P8-CASE-001', 'P8-CASE-002', 'P8-DUP-001']
+        lines = ['picked_count: 33', 'picked_ids:'] + [f'  - {i}' for i in picked] \
+                + ['drop_ids:', '  - P8-DUP-001']
+        wf._llm = lambda cfg, prompt, **kw: '```yaml' + chr(10) + chr(10).join(lines) + chr(10) + '```'
+        wf._curate_global_smoke(cases)
+        ids = [t['id'] for t in _json.loads(wf.prototype.smoke_json)['smoke_testcases']]
+        self.assertNotIn('P8-DUP-001', ids)
+        self.assertLessEqual(len(ids), SMOKE_TARGET_COUNT)
+
+    def test_curate_does_not_restore_banned_duplicate(self):
+        """被判定重复的用例即使绑定唯一需求点，也不许被「需求点保护」补回。"""
+        import json as _json
+        wf = self._wf()
+        cases = self._curate_cases()
+        picked = [f'P1-SMOKE-{i:03d}' for i in range(1, 31)]
+        lines = ['picked_count: 30', 'picked_ids:'] + [f'  - {i}' for i in picked] \
+                + ['drop_ids:', '  - P8-DUP-001']
+        wf._llm = lambda cfg, prompt, **kw: '```yaml' + chr(10) + chr(10).join(lines) + chr(10) + '```'
+        wf._curate_global_smoke(cases)
+        ids = [t['id'] for t in _json.loads(wf.prototype.smoke_json)['smoke_testcases']]
+        self.assertNotIn('P8-DUP-001', ids, '预算有余也不能把合并掉的重复项补回来')
+        self.assertIn('P8-CASE-001', ids, '画布保底仍要留住该画布的其它用例')
+        self.assertEqual(len(ids), 31)
+
+    def test_curate_still_restores_point_when_not_banned(self):
+        """控制组：没有 drop_ids 时，保护逻辑仍应正常补回唯一需求点。"""
+        import json as _json
+        wf = self._wf()
+        cases = self._curate_cases()
+        picked = [f'P1-SMOKE-{i:03d}' for i in range(1, 31)]
+        lines = ['picked_count: 30', 'picked_ids:'] + [f'  - {i}' for i in picked] + ['drop_ids: []']
+        wf._llm = lambda cfg, prompt, **kw: '```yaml' + chr(10) + chr(10).join(lines) + chr(10) + '```'
+        wf._curate_global_smoke(cases)
+        ids = [t['id'] for t in _json.loads(wf.prototype.smoke_json)['smoke_testcases']]
+        self.assertIn('P8-DUP-001', ids, 'banned 只针对被判定重复的 id，不能误伤正常保护')
+
+    # ---------- 同画布高置信近义合并（不同需求点也合） ----------
+    def test_dedup_same_canvas_different_verify_point(self):
+        """「点击已获取的贴纸」/「查看已获取贴纸的详情样式」是同一件事，挂两个点也合并。"""
+        cases = [
+            {'id': 'A', '_source_page': 'P5 贴纸册', 'verify_point': 'P5-M1-F004',
+             'title': '点击已获取的贴纸',
+             'pass_criteria': '进入「贴纸详情」页面，展示该贴纸的已获取样式',
+             'execution_order': 1},
+            {'id': 'B', '_source_page': 'P5 贴纸册', 'verify_point': 'P5-M1-F005',
+             'title': '查看已获取贴纸的详情样式',
+             'pass_criteria': '详情页按已获取样式展示该贴纸，与贴纸册中该贴纸的获取状态一致',
+             'execution_order': 2},
+        ]
+        kept = self._wf()._smoke_dedup_similar(cases)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]['title'], '点击已获取的贴纸', '合并后要保留动作步骤，不能只剩「查看…样式」')
+
+    def test_dedup_keeps_label_chain_steps(self):
+        """「进入页面看新增标签」/「点击标签筛列表」是链路两步，实测 0.46/0.43，不能合。"""
+        cases = [
+            {'id': 'A', '_source_page': 'P12 部位标签', 'verify_point': 'P12-M1-F001',
+             'title': '进入跑步机器械详情页查看器械动作分类标签',
+             'pass_criteria': '器械动作分类标签行中出现新增的"有氧"标签，与既有分类标签并列展示'},
+            {'id': 'B', '_source_page': 'P12 部位标签', 'verify_point': 'P12-M1-F001',
+             'title': '点击器械动作分类的【有氧】标签',
+             'pass_criteria': '动作列表按"有氧"标签过滤，仅展示归属有氧的动作，筛选结果正常加载'},
+        ]
+        self.assertEqual(len(self._wf()._smoke_dedup_similar(cases)), 2)
+
+    def test_dedup_keeps_save_and_album_steps(self):
+        """P7 分享链路「保存图片」/「打开相册查看」是相邻两步，实测 0.64/0.50，不能合。"""
+        cases = [
+            {'id': 'A', '_source_page': 'P7 分享贴纸', 'verify_point': 'P7-M1-F006',
+             'title': '点击分享面板的【保存图片】',
+             'pass_criteria': '保存成功，提示保存成功，分享卡片图片已写入系统相册'},
+            {'id': 'B', '_source_page': 'P7 分享贴纸', 'verify_point': 'P7-M1-F006',
+             'title': '打开相册查看已保存的贴纸分享图片',
+             'pass_criteria': '相册中存在对应的贴纸分享卡片图片，内容与分享页面展示的卡片一致'},
+        ]
+        self.assertEqual(len(self._wf()._smoke_dedup_similar(cases)), 2)
+
+    # ---------- 精选防「删过头」 ----------
+    def test_curate_does_not_wipe_single_case_canvas(self):
+        """AI 把某画布唯一一条列进 drop_ids，且没 pick 它 → 必须撤销删除并保底捞回。
+
+        回归真实问题：60→33 那次 AI 列了 26 条 drop_ids，P1 健身日历、P15 登录整块消失。
+        """
+        import json as _json
+        wf = self._wf()
+        cases = [{'id': f'P1-SMOKE-{i:03d}', 'title': f'通用用例{i}', 'module': 'M',
+                  'execution_order': i, '_source_page': 'P1 登录'} for i in range(1, 36)]
+        cases.append({'id': 'P15-LOGIN-001', 'title': 'vivo渠道会员账号完成登录',
+                      'module': '登录', 'execution_order': 99, '_source_page': 'P15 登录'})
+        picked = [f'P1-SMOKE-{i:03d}' for i in range(1, 31)]
+        lines = ['picked_count: 30', 'picked_ids:'] + [f'  - {i}' for i in picked] \
+                + ['drop_ids:', '  - P15-LOGIN-001']
+        wf._llm = lambda cfg, prompt, **kw: '```yaml' + chr(10) + chr(10).join(lines) + chr(10) + '```'
+        wf._curate_global_smoke(cases)
+        ids = [t['id'] for t in _json.loads(wf.prototype.smoke_json)['smoke_testcases']]
+        self.assertIn('P15-LOGIN-001', ids, '不许因为去重让登录画布变 0 条')
+
+    def test_curate_drop_ids_capped(self):
+        """drop_ids 列 20 条时，后端最多只执行 SMOKE_MAX_DROPS 条（防 AI 批量清空）。"""
+        import json as _json
+        from apps.requirement_analysis.modao_workflow import SMOKE_MAX_DROPS
+        wf = self._wf()
+        cases = [{'id': f'P1-SMOKE-{i:03d}', 'title': f'通用用例{i}', 'module': 'M',
+                  'execution_order': i, '_source_page': 'P1 登录'} for i in range(1, 36)]
+        picked = [c['id'] for c in cases]
+        drops = [f'P1-SMOKE-{i:03d}' for i in range(1, 21)]
+        lines = ['picked_count: 35', 'picked_ids:'] + [f'  - {i}' for i in picked] \
+                + ['drop_ids:'] + [f'  - {i}' for i in drops]
+        wf._llm = lambda cfg, prompt, **kw: '```yaml' + chr(10) + chr(10).join(lines) + chr(10) + '```'
+        wf._curate_global_smoke(cases)
+        ids = [t['id'] for t in _json.loads(wf.prototype.smoke_json)['smoke_testcases']]
+        self.assertEqual(len(ids), 35 - SMOKE_MAX_DROPS)
+
+    # ---------- 最终收口 ----------
+    def test_final_polish_drops_three_hard_cases(self):
+        """通用登录 / 纯随机样式 / 文不对题的分享，三条都清掉，有效用例保留。"""
+        cases = [
+            {'id': 'A', '_source_page': 'P15 登录', 'title': '输入验证码并点击【登录】',
+             'pass_criteria': '登录成功，进入 APP 首页，账号处于已登录状态'},
+            {'id': 'B', '_source_page': 'P15 登录', 'title': 'vivo 渠道会员账号完成登录',
+             'pass_criteria': '登录成功后直接进入 APP 首页，不出现引导流程'},
+            {'id': 'C', '_source_page': 'P2 详情页', 'title': '退出后重新进入累计燃烧详情页查看糖果样式',
+             'pass_criteria': '两次进入页面糖果样式随机展示，样式不完全相同'},
+            {'id': 'D', '_source_page': 'P7 分享贴纸', 'title': '点击分享面板的【保存图片】',
+             'pass_criteria': '成功调起小红书分享能力，分享内容为当前贴纸分享卡片'},
+            {'id': 'E', '_source_page': 'P1 健身日历', 'title': '在健身日历点击分享并保存图片',
+             'pass_criteria': '保存成功且相册中可查看对应图片'},
+        ]
+        kept = self._wf()._smoke_final_polish(cases)
+        self.assertEqual([c['id'] for c in kept], ['B', 'E'])
+
+    def test_final_polish_keeps_guide_case_without_generic_login(self):
+        """登录画布没有「不走引导」用例时，不误删正常的登录链路用例。"""
+        cases = [
+            {'id': 'A', '_source_page': 'P15 登录', 'title': '会员账号完成登录',
+             'pass_criteria': '登录成功，进入 APP 首页，账号处于已登录状态'},
+        ]
+        self.assertEqual(len(self._wf()._smoke_final_polish(cases)), 1)
+
+    def test_final_polish_keeps_real_save_case(self):
+        """标题写保存图片、预期也确实是相册可见的，不能删。"""
+        cases = [
+            {'id': 'A', '_source_page': 'P7 分享贴纸', 'title': '点击分享面板的【保存图片】',
+             'pass_criteria': '保存成功，提示保存成功，分享卡片图片已写入系统相册'},
+        ]
+        self.assertEqual(len(self._wf()._smoke_final_polish(cases)), 1)
+
+    def test_dedup_merges_static_observe_fragments(self):
+        """「查看新增标题」/「进入页面查看下方板块」实测 t=0.67/c=0.54，是同页核对碎片。"""
+        cases = [
+            {'id': 'A', '_source_page': 'P1 健身日历', 'verify_point': 'P1-M1-F002',
+             'title': '查看健身日历下方新增标题',
+             'pass_criteria': '健身日历下方三卡片板块上方展示新增标题，标题可见且与三卡片板块对应'},
+            {'id': 'B', '_source_page': 'P1 健身日历', 'verify_point': 'P1-M1-F001',
+             'title': '进入健身日历查看下方板块',
+             'pass_criteria': '原"统计"板块已被替换为"累计燃烧+累计最多动作+贴纸册"三个卡片，上方展示新增标题'},
+        ]
+        self.assertEqual(len(self._wf()._smoke_dedup_similar(cases)), 1)
+
+    def test_dedup_keeps_direction_chain_steps(self):
+        """「点全部动作进列表」/「从列表返回详情页」是往返链路，标题不含观察动词，不能合。"""
+        cases = [
+            {'id': 'A', '_source_page': 'P3 详情页', 'verify_point': 'P3-M1-F016',
+             'title': '点击详情页的【全部动作】',
+             'pass_criteria': '跳转进入全部动作列表页，列表正常加载展示动作数据'},
+            {'id': 'B', '_source_page': 'P3 详情页', 'verify_point': 'P3-M1-F017',
+             'title': '从全部动作列表进入累计燃脂最多动作详情页',
+             'pass_criteria': '进入累计燃脂最多动作详情页，页面上的【全部动作】按钮已隐藏'},
+        ]
+        self.assertEqual(len(self._wf()._smoke_dedup_similar(cases)), 2)
