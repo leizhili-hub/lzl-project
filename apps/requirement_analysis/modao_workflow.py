@@ -5038,18 +5038,31 @@ class ModaoWorkflow:
         return smoke_json
 
     @_timed_stage('冒烟直通车')
-    def run_smoke_direct(self):
+    def run_smoke_direct(self, target_page_ids=None):
         """冒烟直通车：跳过 p1/p2/p3 完整用例流程，直接基于阶段1结构化摘要生成冒烟用例。
 
-        - 画布级运行（构造传了 page_ids）：处理目标画布，写各画布 page_smoke_json；
-        - 任务级运行（无 page_ids）：处理全部选中画布，**不写单画布产物**（避免看板散乱），
-          各画布候选只在内存中合并 → 全局精选/截断到 SMOKE_MAX_COUNT → 写 prototype.smoke_json；
+        - 任务级运行（默认，构造未传 page_ids）：处理全部选中画布，**不写单画布产物**
+          （避免看板散乱），各画布候选只在内存中合并 → 全局精选/截断到
+          SMOKE_MAX_COUNT → 覆盖写 prototype.smoke_json；
+        - target_page_ids：[int] 看板上勾选的画布子集。只收敛「本次参与生成的画布」，
+          **不改变任务级语义**：仍是合并 → 全局精选 → 一份全局清单覆盖旧产物。
+          按 id 精确定位，不经过 _selected_page_names() 的名字集合，规避同名画布
+          （page_name 非唯一键）被一并命中，也不受 needs_rerun 收敛影响——勾选优先。
+          不传（全选）时走 _target_pages_qs()，保持历史「整条需求链接」行为；
+        - 画布级独立运行（构造传了 page_ids）：处理目标画布，写各画布 page_smoke_json；
         - 前置条件：画布已完成阶段1结构化（page_summary 非空），未完成的跳过并记日志；
         - 不推进 current_stage / rerun_stages：冒烟直通车是旁路产物，
           看板阶段标签仍反映真实流水线进度。
         """
         task_level = self.page_ids is None
-        pages = list(self._target_pages_qs())
+        if target_page_ids:
+            # 勾选子集：只按 id 取，避开同名画布坑；按页码排序保证跨画布执行序稳定。
+            pages = list(self.prototype.pages.filter(
+                id__in=list(target_page_ids)).order_by('page_no', 'id'))
+            scope = f'勾选的 {len(pages)} 个画布'
+        else:
+            pages = list(self._target_pages_qs())
+            scope = f'{len(pages)} 个画布'
         if not pages:
             self._log('冒烟直通车：没有可处理的画布，中止')
             return {'generated': 0}
@@ -5063,7 +5076,7 @@ class ModaoWorkflow:
                     self._log(f'冒烟直通车：已清空 {cleared} 个画布的历史冒烟产物（覆盖式更新）')
             except Exception as e:
                 logger.warning('[run_smoke_direct] 清理历史单画布冒烟产物失败: %s', e)
-        self._log(f'开始冒烟直通车生成（{len(pages)} 个画布，' +
+        self._log(f'开始冒烟直通车生成（{scope}，' +
                   (f'全局限额 {SMOKE_MAX_COUNT} 条' if task_level else f'上限 {SMOKE_MAX_COUNT} 条/画布') + '）...')
         generated, skipped, all_cases = 0, [], []
         skipped_ui = []

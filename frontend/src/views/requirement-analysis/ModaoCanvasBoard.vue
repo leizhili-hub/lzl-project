@@ -10,8 +10,8 @@
         <el-button size="small" type="primary" plain @click="goToPipeline">📊 主流水线</el-button>
         <el-button size="small" type="success" plain @click="goToCaseMerge">🧪 用例集合</el-button>
         <el-button size="small" type="warning" @click="runTaskSmokeDirect"
-          :loading="busy" :disabled="smokeWaiting">
-          {{ smokeWaiting ? '⏳ 冒烟生成中…' : '🚀 生成冒烟测试' }}
+          :loading="busy" :disabled="smokeWaiting" :title="smokeScopeHint">
+          {{ smokeWaiting ? '⏳ 冒烟生成中…' : ('🚀 生成冒烟测试' + smokeScope.label) }}
         </el-button>
         <el-button size="small" @click="loadDetail" :loading="loading">刷新</el-button>
       </div>
@@ -140,8 +140,8 @@
           </el-select>
           <span class="cases-count">共 {{ filteredCases.length }} 条正式用例 / {{ filteredSmoke.length }} 条冒烟</span>
           <el-button type="warning" size="small" :loading="busy" :disabled="smokeWaiting"
-            style="margin-left: auto" @click="runTaskSmokeDirect">
-            {{ smokeWaiting ? '⏳ 冒烟生成中…' : '🚀 生成冒烟测试' }}
+            style="margin-left: auto" :title="smokeScopeHint" @click="runTaskSmokeDirect">
+            {{ smokeWaiting ? '⏳ 冒烟生成中…' : ('🚀 生成冒烟测试' + smokeScope.label) }}
           </el-button>
         </div>
 
@@ -567,6 +567,34 @@ export default {
       const selected = this.totalSelectedCount
       const total = (this.filteredPages || []).length
       return selected > 0 && selected < total
+    },
+    // 生成冒烟的作用域：看板上勾选了哪些画布，就只对这些画布生成。
+    // 数据库 selected 默认 True ⇒ 新任务默认全选 ⇒ 不传 page_ids，保持「整条需求链接」原行为。
+    // 这里用 this.pages（全量）而非 filteredPages：文件夹筛选只影响查看，
+    // 不该悄悄改变生成范围；真正决定范围的是每个画布自己的勾选框。
+    smokeScope() {
+      const pages = this.pages || []
+      const selected = pages.filter(p => p.selected)
+      const structured = selected.filter(p => (p.current_stage || 0) >= 1)
+      const isAll = pages.length > 0 && selected.length === pages.length
+      return {
+        total: pages.length,
+        selectedCount: selected.length,
+        structuredCount: structured.length,
+        ids: selected.map(p => p.id),
+        isAll,
+        // 按钮文字：部分勾选时带上数量，默认全选不加噪
+        label: (!isAll && selected.length) ? ` (已勾 ${selected.length})` : '',
+      }
+    },
+    smokeScopeHint() {
+      const s = this.smokeScope
+      if (!s.total) return '尚未读取到画布，请先刷新'
+      if (s.isAll) {
+        return `默认对全部 ${s.total} 个画布生成；如需只生成部分，请到「画布任务看板」取消勾选后重试`
+      }
+      if (!s.selectedCount) return '当前未勾选任何画布，请先到「画布任务看板」勾选要生成的画布'
+      return `将仅对勾选的 ${s.selectedCount} 个画布生成（其中 ${s.structuredCount} 个已完成结构化），未勾选的画布不纳入`
     },
   },
   watch: {
@@ -1142,18 +1170,38 @@ export default {
       }
     },
     async runTaskSmokeDirect() {
-      // 任务级冒烟直通车：对整个需求链接生成一份全局冒烟清单（≤60 条，不落单画布产物）
+      // 任务级冒烟直通车：生成一份全局冒烟清单（≤60 条，不落单画布产物）。
+      // 看板上勾了哪些画布，就只对这些画布生成；默认全选 = 整条需求链接。
       if (this.busy) return
-      // 注意：看板首屏是 light 模式，不含 page_summary，只能用 current_stage 判断结构化完成度
-      const structPages = (this.pages || []).filter(p => (p.current_stage || 0) >= 1)
-      if (!structPages.length) {
-        this.$message.warning('还没有画布完成结构化，请先运行「🔧 结构化」')
+      const scope = this.smokeScope
+      if (!scope.total) {
+        this.$message.warning('尚未读取到画布，请先刷新页面')
         return
       }
+      if (!scope.selectedCount) {
+        this.$message.warning('当前未勾选任何画布，请先在「画布任务看板」勾选要生成的画布')
+        return
+      }
+      // 注意：看板首屏是 light 模式，不含 page_summary，只能用 current_stage 判断结构化完成度
+      const structPages = (this.pages || []).filter(p => p.selected && (p.current_stage || 0) >= 1)
+      if (!structPages.length) {
+        this.$message.warning('勾选的画布都还没完成结构化，请先运行「🔧 结构化」')
+        return
+      }
+      const scopeDesc = scope.isAll
+        ? `本任务全部 ${structPages.length} 个已结构化画布`
+        : `勾选的 ${scope.selectedCount} 个画布（其中 ${structPages.length} 个已结构化）`
+      const skipTip = (scope.selectedCount > structPages.length)
+        ? `\n其中 ${scope.selectedCount - structPages.length} 个画布尚未结构化，本次会被跳过。`
+        : ''
+      const rangeTip = scope.isAll
+        ? ''
+        : '\n未勾选的画布不会纳入本次生成（如需全量，请先「全选当前画布」）。'
       try {
         await this.$confirm(
-          `将对本任务已结构化的 ${structPages.length} 个画布生成一份全局冒烟测试用例` +
-          `（整个需求链接共用上限 60 条，跨画布统筹排序，预计需要几分钟）。是否继续？`,
+          `将对${scopeDesc}生成一份全局冒烟测试用例` +
+          `（整个需求链接共用上限 60 条，跨画布统筹排序，预计需要几分钟）。` +
+          skipTip + rangeTip + '\n\n是否继续？',
           '生成冒烟测试',
           { type: 'info', confirmButtonText: '开始生成', cancelButtonText: '取消' }
         )
@@ -1167,7 +1215,9 @@ export default {
         await request({
           url: `${this.base()}/${this.protoId}/smoke-direct/`,
           method: 'post',
-          data: {},
+          // 全选不传 page_ids：后端按任务级默认全量，行为与历史一致。
+          // 部分勾选传勾选画布 id：后端按 id 精确定位，同名画布不会被误纳入。
+          data: scope.isAll ? {} : { page_ids: scope.ids },
         })
         this.smokeWaiting = true
         this._smokeWaitStart = Date.now()

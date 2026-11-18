@@ -903,3 +903,147 @@ class SmokeCrossPageDedupTests(SimpleTestCase):
              'pass_criteria': '进入累计燃脂最多动作详情页，页面上的【全部动作】按钮已隐藏'},
         ]
         self.assertEqual(len(self._wf()._smoke_dedup_similar(cases)), 2)
+
+
+class SmokeScopeTests(SimpleTestCase):
+    """看板勾选画布 → 冒烟直通车只对这些画布生成，且仍产出一份全局清单。
+
+    历史语义坑：page_ids 原本是「画布级独立运行」开关，传了会写
+    page_smoke_json、绕开全局精选。现在勾选子集只收敛「本次参与生成的画布」，
+    仍须走「内存合并 → 全局精选 → 覆盖写 prototype.smoke_json」。
+    """
+
+    class _FakeQS:
+        def __init__(self, pages):
+            self._pages = list(pages)
+
+        def __iter__(self):
+            return iter(self._pages)
+
+        def filter(self, **kw):
+            ids = kw.get('id__in')
+            if ids is not None:
+                return SmokeScopeTests._FakeQS(
+                    [p for p in self._pages if p.id in set(ids)])
+            return self  # page_smoke_json 清空链路
+
+        def order_by(self, *fields):
+            return SmokeScopeTests._FakeQS(
+                sorted(self._pages, key=lambda p: (p.page_no or 0, p.id)))
+
+        def exclude(self, **kw):
+            return self
+
+        def update(self, **kw):
+            return 0
+
+    class _FakePages:
+        def __init__(self, pages):
+            self._pages = list(pages)
+
+        def all(self):
+            return SmokeScopeTests._FakeQS(self._pages)
+
+        def filter(self, **kw):
+            return SmokeScopeTests._FakeQS(self._pages).filter(**kw)
+
+    @staticmethod
+    def _page(pid, no, name, summary=None):
+        from types import SimpleNamespace
+        return SimpleNamespace(id=pid, page_no=no, page_name=name,
+                               page_summary=summary if summary is not None else f'SUMMARY-{pid}',
+                               work_log='', page_smoke_json='',
+                               save=lambda update_fields=None: None)
+
+    def _wf(self, pages):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from apps.requirement_analysis import modao_workflow as mw
+
+        wf = mw.ModaoWorkflow.__new__(mw.ModaoWorkflow)
+        logs = []
+        wf._log = lambda m='', *a, **k: logs.append(str(m))
+        wf.page_ids = None                 # 任务级（视图层不再给 _build_wf 传 page_ids）
+        wf.analyzer_config = None
+        proto = SimpleNamespace(id=1, pages=self._FakePages(pages),
+                                smoke_json='', save=lambda update_fields=None: None)
+        wf.prototype = proto
+        llm_calls = []
+        wf._llm = lambda cfg, prompt, **kw: llm_calls.append(prompt) or 'OUT'
+        wf._smoke_post_process = lambda sj, page_name='': sj
+        wf._parse_summary_points = lambda s: []
+        wf._change_points = lambda pts: []      # 跳过补漏/覆盖统计链路
+        curated = []
+        wf._curate_global_smoke = lambda cases, **kw: curated.append(cases)
+        # 模块级函数打桩：不读提示词模板、不真解析 YAML
+        patches = [
+            patch.object(mw, 'render_prompt',
+                         side_effect=lambda tpl, **kw: 'PROMPT::' + str(kw.get('requirement_yaml', ''))),
+            patch.object(mw, '_extract_block', side_effect=lambda content, lang=None: content),
+            patch.object(mw, '_parse_yaml', side_effect=lambda text: {
+                'smoke_testcases': [{'id': 'S1', 'title': '走一步',
+                                     'pass_criteria': '走通', 'execution_order': 1}],
+                'smoke_overview': {'final_count': 1},
+            }),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return wf, proto, llm_calls, curated, logs
+
+    def test_target_page_ids_only_processes_selected_pages(self):
+        pages = [self._page(1, 1, '登录'), self._page(2, 2, '目标'), self._page(3, 3, '连胜')]
+        wf, _proto, llm_calls, curated, logs = self._wf(pages)
+        result = wf.run_smoke_direct(target_page_ids=[1, 3])
+        self.assertEqual(result['generated'], 2)
+        self.assertEqual(len(llm_calls), 2)
+        joined = '\n'.join(llm_calls)
+        self.assertIn('SUMMARY-1', joined)
+        self.assertIn('SUMMARY-3', joined)
+        self.assertNotIn('SUMMARY-2', joined)      # 未勾选的 P2 完全不参与
+        self.assertEqual(len(curated), 1, '勾选子集仍须走任务级全局精选')
+        self.assertEqual(len(curated[0]), 2, '候选只来自勾选的 2 个画布')
+        self.assertTrue(all(p.page_smoke_json == '' for p in pages),
+                        '任务级不得写出单画布 page_smoke_json')
+        self.assertTrue(any('勾选的 2 个画布' in l for l in logs))
+
+    def test_no_target_ids_keeps_full_task_scope(self):
+        pages = [self._page(1, 1, '登录'), self._page(2, 2, '目标'), self._page(3, 3, '连胜')]
+        wf, _proto, llm_calls, curated, logs = self._wf(pages)
+        wf._target_pages_qs = lambda: self._FakeQS(pages)
+        result = wf.run_smoke_direct()
+        self.assertEqual(result['generated'], 3)
+        self.assertEqual(len(llm_calls), 3)
+        self.assertEqual(len(curated), 1)
+        self.assertTrue(any('3 个画布' in l for l in logs))
+        self.assertFalse(any('勾选的' in l for l in logs))
+
+    def test_subset_uses_id_not_page_name(self):
+        """同名画布坑：只允许按 id 精确定位，勾一张不能把另一张同名的一起带进来。"""
+        pages = [self._page(2, 2, '目标'), self._page(4, 4, '目标')]
+        wf, _proto, llm_calls, _curated, _logs = self._wf(pages)
+        result = wf.run_smoke_direct(target_page_ids=[2])
+        self.assertEqual(result['generated'], 1)
+        self.assertEqual(len(llm_calls), 1)
+        self.assertIn('SUMMARY-2', llm_calls[0])
+        self.assertNotIn('SUMMARY-4', llm_calls[0])
+
+    def test_view_keeps_smoke_task_level(self):
+        """视图层不得把 page_ids 传给 _build_wf（否则切成画布级独立运行）。"""
+        import inspect
+        from pathlib import Path
+        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
+        from apps.requirement_analysis import modao_views
+        self.assertIn('target_page_ids',
+                      inspect.signature(ModaoWorkflow.run_smoke_direct).parameters)
+        # @api_view 会把函数替换成 as_view() 生成的 view，getsource 取不到原函数体，
+        # 因此直接读源文件，按函数名切出「def modao_smoke_direct」到下一个顶层 def。
+        full = Path(modao_views.__file__).read_text(encoding='utf-8')
+        start = full.index('def modao_smoke_direct(')
+        nxt = full.find('\ndef ', start + 1)
+        body = full[start:nxt if nxt > 0 else len(full)]
+        self.assertIn('run_smoke_direct(target_page_ids=page_ids)', body)
+        build_lines = [l.strip() for l in body.splitlines()
+                       if l.strip().startswith('wf = _build_wf(')]
+        self.assertEqual(len(build_lines), 1)
+        self.assertNotIn('page_ids=', build_lines[0])
