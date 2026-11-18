@@ -4915,18 +4915,24 @@ class ModaoWorkflow:
                           f'覆盖 {smoke_json["smoke_overview"]["requirement_coverage"]["covered_points"]} 个'
                           + (f'（补漏 {gapfilled} 条）' if gapfilled else ''))
             cases = smoke_json.get('smoke_testcases') or []
-            if task_level and points:
-                all_points.extend(points)
-                _, miss = self._smoke_coverage(cases, points)
-                all_missing.extend({
-                    'point_id': m['id'], 'point_text': m['text'][:120],
-                    'page': f'P{p.page_no} {p.page_name}',
-                } for m in miss)
             if task_level:
-                # 任务级：候选只留内存；id 加 P{页码} 前缀防跨画布编号冲突（各画布 AI 都从 001 起编）
+                # 任务级：候选只留内存；id / verify_point 都加 P{页码} 前缀。
+                # 各画布的需求点编号各自从 M1-F001 起编，不加前缀会在全局统计时
+                # 被当成同一个点（覆盖率显示 8/108 的根因），也会让精选的需求点保护失效。
+                if points:
+                    ranked_points = [{**pt, 'id': f'P{p.page_no}-{pt["id"]}'} for pt in points]
+                    all_points.extend(ranked_points)
+                    _, miss = self._smoke_coverage(cases, points)
+                    all_missing.extend({
+                        'point_id': f'P{p.page_no}-{m["id"]}', 'point_text': m['text'][:120],
+                        'page': f'P{p.page_no} {p.page_name}',
+                    } for m in miss)
                 for tc in cases:
                     if isinstance(tc, dict):
                         tc['id'] = f'P{p.page_no}-{tc.get("id") or "SMOKE-000"}'
+                        vp = str(tc.get('verify_point') or '').strip()
+                        if vp and vp != 'MAIN_FLOW':
+                            tc['verify_point'] = f'P{p.page_no}-{vp}'
                         tc['_source_pid'] = p.id
                         tc['_source_page'] = f'P{p.page_no} {p.page_name}'
                 all_cases.extend(cases)
@@ -4939,19 +4945,51 @@ class ModaoWorkflow:
             generated += 1
         # 任务级：全局精选 + 总量 60 硬上限，只写 prototype.smoke_json（不落单画布字段）
         if task_level and all_cases:
-            self._curate_global_smoke(all_cases, total_points=len(all_points),
-                                      missing_points=all_missing)
+            self._curate_global_smoke(all_cases, points=all_points, missing_points=all_missing)
         self._log(f'冒烟直通车完成：处理 {generated} 个画布' +
                   (f'，跳过未结构化 {len(skipped)} 个（{"、".join(skipped)}）' if skipped else ''))
         return {'generated': generated, 'skipped': skipped}
 
-    def _curate_global_smoke(self, all_cases, total_points=None, missing_points=None):
+    def _balanced_pick(self, cases, limit):
+        """按画布均衡截断：先保证每个画布至少 1 条，再按原顺序补足到 limit。
+
+        单纯按 execution_order 截断会让排在后面的画布整块消失（各画布内部
+        序号都从 1 开始，跨画布没有可比性），均衡截断保证每个画布都有代表用例。
+        返回 (kept, dropped)，kept 保持原始业务顺序。
+        """
+        if len(cases) <= limit:
+            return list(cases), []
+        picked, seen_pages = [], set()
+        for tc in cases:
+            pg = tc.get('_source_page')
+            if pg not in seen_pages:
+                seen_pages.add(pg)
+                picked.append(tc)
+        picked_ids = {id(t) for t in picked}
+        for tc in cases:
+            if len(picked) >= limit:
+                break
+            if id(tc) not in picked_ids:
+                picked.append(tc)
+                picked_ids.add(id(tc))
+        if len(picked) > limit:      # 画布数多到超上限的极端情况
+            picked = picked[:limit]
+            picked_ids = {id(t) for t in picked}
+        kept = [tc for tc in cases if id(tc) in picked_ids]
+        dropped = [tc for tc in cases if id(tc) not in picked_ids]
+        return kept, dropped
+
+    def _curate_global_smoke(self, all_cases, points=None, missing_points=None):
         """任务级冒烟全局统筹：候选合并 → 超上限时 LLM 精选（失败回退按序截断）→ 写全局 smoke_json。
 
         只写 prototype.smoke_json，不回写单画布 page_smoke_json（用户决策：任务级不保留单画布产物）。
-        total_points / missing_points 为各画布需求点覆盖的汇总，用于前端展示「需求点覆盖 x/y」。
+        points 为各画布需求点汇总（id 已带 P{页码} 前缀，全局唯一），用于区分
+        「生成阶段就没覆盖」与「被 60 条上限砍掉」。
         """
+        points = points or []
         total = len(all_cases)
+        # 截断前的覆盖情况：代表生成能力上限（候选阶段是否覆盖了所有需求点）
+        covered_before, missing_before = self._smoke_coverage(all_cases, points) if points else ({}, [])
         if total > SMOKE_MAX_COUNT:
             compact = [{'id': tc.get('id'), 'source': tc.get('_source_page'),
                         'module': tc.get('module'), 'title': tc.get('title'),
@@ -5000,10 +5038,9 @@ class ModaoWorkflow:
                 all_cases = curated
             else:
                 self._log(f'  [全局统筹] 精选结果不可用，回退为按执行顺序截断前 {SMOKE_MAX_COUNT} 条')
-        # 全局排序 + 截断 + 重排执行序号
+        # 全局排序 + 均衡截断 + 重排执行序号
         all_cases.sort(key=lambda t: t.get('execution_order') if isinstance(t.get('execution_order'), int) else 9999)
-        dropped = all_cases[SMOKE_MAX_COUNT:]
-        all_cases = all_cases[:SMOKE_MAX_COUNT]
+        all_cases, dropped = self._balanced_pick(all_cases, SMOKE_MAX_COUNT)
         kept_pages = {t.get('_source_page') for t in all_cases}
         uncovered = sorted({t.get('_source_page') for t in dropped} - kept_pages - {None})
         for idx, tc in enumerate(all_cases, 1):
@@ -5012,14 +5049,27 @@ class ModaoWorkflow:
         for tc in all_cases:
             m = str(tc.get('module') or '未分模块')
             by_module[m] = by_module.get(m, 0) + 1
+        # 最终清单里保留的需求点（受 60 条上限限制，必然少于候选阶段的覆盖数）
         vps = sorted({str(tc.get('verify_point')) for tc in all_cases
                       if tc.get('verify_point') and str(tc.get('verify_point')) != 'MAIN_FLOW'})
-        coverage = {'covered_points': len(vps), 'covered_ids': vps}
-        if total_points:
-            coverage['total_points'] = total_points
+        coverage = {
+            # 生成阶段覆盖（候选 146 条时算）：反映 AI 是否理解了全部需求点
+            'covered_points': len(covered_before) if points else len(vps),
+            'total_points': len(points) if points else 0,
+            # 最终 60 条清单里实际保留的验证点数：受上限限制
+            'kept_points': len(vps),
+            'kept_ids': vps,
+        }
+        if missing_before:
+            coverage['missing'] = [{'point_id': p['id'], 'point_text': p['text'][:120]}
+                                   for p in missing_before]
         if missing_points:
-            # 生成阶段就没覆盖到的需求点（与"因 60 条限额未进清单"区分开）
-            coverage['missing'] = missing_points
+            # 各画布补漏后仍未覆盖的点（含画布信息），与"因 60 条限额未进清单"区分开
+            coverage['missing_detail'] = missing_points
+        if dropped:
+            page_lost = sorted({t.get('_source_page') for t in dropped} - kept_pages - {None})
+            if page_lost:
+                coverage['pages_trimmed'] = page_lost
         overview = {
             'scope': '全需求链接',
             'suggested_count': total,
@@ -5027,8 +5077,9 @@ class ModaoWorkflow:
             'total_smoke': len(all_cases),
             'truncated': total > len(all_cases),
             'by_module': [{'module': m, 'smoke_count': c} for m, c in by_module.items()],
-            # 全局视角的需求点覆盖：最终清单里绑定了 verify_point 的需求点数
             'requirement_coverage': coverage,
+            # 生成时间戳：前端据此显示「生成于 HH:MM」，解决"看不出有没有重新生成"
+            'generated_at': timezone.now().strftime('%Y-%m-%d %H:%M:%S'),
         }
         if uncovered:
             overview['uncovered_modules'] = uncovered

@@ -343,4 +343,62 @@ modules:
         ids = [t['id'] for t in data['smoke_testcases']]
         self.assertIn('P1-SMOKE-999', ids)
         self.assertEqual(len(ids), 60)
-        self.assertEqual(data['smoke_overview']['requirement_coverage']['covered_ids'], ['M1-F004'])
+        self.assertEqual(data['smoke_overview']['requirement_coverage']['kept_ids'], ['M1-F004'])
+
+
+class SmokeGlobalBalanceTests(SimpleTestCase):
+    """任务级统筹的均衡截断与元数据契约。
+
+    回归真实缺陷：105 任务候选 146 条，全局精选后仍有 131 条，按 execution_order
+    直接截断 60 条，导致排在后面的画布整块消失；同时 overview 缺 generated_at，
+    前端无法判断清单是不是本次重新生成的。
+    """
+
+    def _wf(self):
+        from types import SimpleNamespace
+        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
+        wf = ModaoWorkflow.__new__(ModaoWorkflow)
+        wf._log = lambda *a, **k: None
+        proto = SimpleNamespace(smoke_json='', save=lambda update_fields=None: None)
+        wf.prototype = proto
+        wf._proto = proto
+        return wf
+
+    def _cases(self, pages, per_page):
+        out = []
+        for pi, pg in enumerate(pages, 1):
+            for i in range(1, per_page + 1):
+                out.append({'id': f'P{pi}-SMOKE-{i:03d}', 'title': f'{pg} 用例{i}', 'module': pg,
+                            'execution_order': i, '_source_page': pg})
+        return out
+
+    def test_balanced_pick_keeps_every_canvas(self):
+        pages = ['P1 登录', 'P2 主页', 'P3 详情']
+        cases = self._cases(pages, 5)          # 15 条 / 3 画布
+        kept, dropped = self._wf()._balanced_pick(cases, 6)
+        self.assertEqual(len(kept), 6)
+        self.assertEqual(len(dropped), 9)
+        # 每个画布都必须有代表用例，不能整块丢
+        self.assertEqual({t['_source_page'] for t in kept}, set(pages))
+
+    def test_balanced_pick_more_pages_than_limit(self):
+        pages = [f'P{i} 画布' for i in range(1, 11)]
+        kept, _ = self._wf()._balanced_pick(self._cases(pages, 2), 3)
+        self.assertEqual(len(kept), 3)
+
+    def test_overview_has_generated_at_and_coverage_split(self):
+        import json as _json
+        wf = self._wf()
+        cases = self._cases(['P1 登录', 'P2 主页'], 3)
+        for tc in cases:
+            tc['verify_point'] = f"P{tc['id'][1]}-M1-F001"
+        points = [{'id': 'P1-M1-F001', 'text': '手机号验证码登录', 'module': '登录', 'source_type': '原文明示'},
+                  {'id': 'P2-M1-F001', 'text': '主页展示累计燃烧数据', 'module': '主页', 'source_type': '原文明示'}]
+        wf._curate_global_smoke(cases, points=points)
+        ov = _json.loads(wf._proto.smoke_json)['smoke_overview']
+        self.assertTrue(ov.get('generated_at'))
+        cov = ov['requirement_coverage']
+        # 生成阶段分母是画布需求点总数（带画布前缀，跨画布不冲突）
+        self.assertEqual(cov['total_points'], 2)
+        self.assertIn('kept_points', cov)
+        self.assertFalse(ov['truncated'])

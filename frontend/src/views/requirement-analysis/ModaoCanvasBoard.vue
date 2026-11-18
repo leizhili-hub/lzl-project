@@ -9,7 +9,10 @@
         <span v-if="proto" class="proto-title">{{ proto.title || ('原型 #' + protoId) }}</span>
         <el-button size="small" type="primary" plain @click="goToPipeline">📊 主流水线</el-button>
         <el-button size="small" type="success" plain @click="goToCaseMerge">🧪 用例集合</el-button>
-        <el-button size="small" type="warning" @click="runTaskSmokeDirect" :loading="busy">🚀 生成冒烟测试</el-button>
+        <el-button size="small" type="warning" @click="runTaskSmokeDirect"
+          :loading="busy" :disabled="smokeWaiting">
+          {{ smokeWaiting ? '⏳ 冒烟生成中…' : '🚀 生成冒烟测试' }}
+        </el-button>
         <el-button size="small" @click="loadDetail" :loading="loading">刷新</el-button>
       </div>
     </div>
@@ -136,13 +139,15 @@
               :value="p.id" />
           </el-select>
           <span class="cases-count">共 {{ filteredCases.length }} 条正式用例 / {{ filteredSmoke.length }} 条冒烟</span>
-          <el-button type="warning" size="small" :loading="busy" style="margin-left: auto"
-            @click="runTaskSmokeDirect">🚀 生成冒烟测试</el-button>
+          <el-button type="warning" size="small" :loading="busy" :disabled="smokeWaiting"
+            style="margin-left: auto" @click="runTaskSmokeDirect">
+            {{ smokeWaiting ? '⏳ 冒烟生成中…' : '🚀 生成冒烟测试' }}
+          </el-button>
         </div>
 
         <el-alert v-if="smokeWaiting" type="info" :closable="false" show-icon
-          title="冒烟测试生成中，预计需要几分钟，完成后列表自动刷新"
-          description="正在逐个画布生成候选用例并做全局统筹（整个需求链接上限 60 条），期间可离开此页。"
+          title="冒烟测试生成中（预计 2-5 分钟），完成后会自动提示并替换下方清单"
+          description="正在逐个画布生成候选用例并做全局统筹（整个需求链接上限 60 条）。下方若已有内容，那是上一次的结果，请以「生成于」时间为准。期间可离开此页，回来仍会自动跟踪进度。"
           style="margin-bottom: 12px" />
 
         <el-empty v-if="!filteredCases.length && !filteredSmoke.length" description="尚无任何用例产物" />
@@ -168,9 +173,14 @@
 
           <div v-if="filteredSmoke.length" class="smoke-block">
             <h4>冒烟测试用例<span v-if="smokeMeta.has" class="smoke-meta">（共 {{ filteredSmoke.length }} 条<template v-if="smokeMeta.suggested"> / AI 建议 {{ smokeMeta.suggested }} 条</template>）</span>
+              <span v-if="smokeMeta.generatedAt" class="smoke-time">生成于 {{ smokeMeta.generatedAt }}</span>
               <el-tag v-if="smokeMeta.coverage" size="small" effect="plain" class="coverage-tag"
                 :type="smokeMeta.coverage.missing.length ? 'warning' : 'success'">
-                需求点覆盖 {{ smokeMeta.coverage.covered }}<template v-if="smokeMeta.coverage.total">/{{ smokeMeta.coverage.total }}</template>
+                生成阶段覆盖 {{ smokeMeta.coverage.covered }}<template v-if="smokeMeta.coverage.total">/{{ smokeMeta.coverage.total }}</template>
+              </el-tag>
+              <el-tag v-if="smokeMeta.coverage && smokeMeta.coverage.kept" size="small" type="info"
+                effect="plain" class="coverage-tag">
+                清单内保留 {{ smokeMeta.coverage.kept }} 个需求点
               </el-tag>
             </h4>
             <el-alert v-if="smokeMeta.coverage && smokeMeta.coverage.missing.length" type="warning"
@@ -184,7 +194,8 @@
               </div>
             </el-alert>
             <el-alert v-if="smokeMeta.truncated" type="warning" :closable="false" show-icon
-              title="已达冒烟条数上限 60 条，部分内容未覆盖" style="margin-bottom: 8px" />
+              title="候选超出 60 条上限，已按画布均衡截断（每个画布均保留代表用例），部分需求点的验证未进入清单"
+              style="margin-bottom: 8px" />
             <el-table :data="filteredSmoke" size="small" border stripe max-height="360">
               <el-table-column type="index" width="48" />
               <el-table-column label="用例标题" min-width="240">
@@ -317,6 +328,7 @@ export default {
       // 冒烟直通车生成中标记：后端是独立线程跑、不改变 proto.status，
       // 前端靠 work_log 里「冒烟直通车完成」的出现判断结束，期间保持轮询并显示进度提示。
       smokeWaiting: false,
+      _smokeWaitStart: 0,
       _smokeDoneMark: 0,
     }
   },
@@ -413,9 +425,11 @@ export default {
               has: true,
               suggested: Number(ov.suggested_count) || 0,
               truncated: !!ov.truncated,
+              generatedAt: ov.generated_at || '',
               coverage: c ? {
                 total: Number(c.total_points) || 0,
                 covered: Number(c.covered_points) || 0,
+                kept: Number(c.kept_points) || 0,
                 missing: Array.isArray(c.missing) ? c.missing : [],
               } : null,
             }
@@ -683,6 +697,19 @@ export default {
           return p
         })
         if (this.isRunning) this.startPoll()
+        // 刷新页面/关掉再回来时恢复"生成中"跟踪：smokeWaiting 是内存状态会丢。
+        // 用工作日志判断后台线程是否还在跑（最后一次「开始」晚于最后一次「完成」）。
+        if (!this.smokeWaiting) {
+          const wl = this.proto.work_log || ''
+          const lastStart = wl.lastIndexOf('开始冒烟直通车生成')
+          const lastDone = wl.lastIndexOf('冒烟直通车完成')
+          if (lastStart >= 0 && lastStart > lastDone) {
+            this.smokeWaiting = true
+            this._smokeDoneMark = wl.split('冒烟直通车完成').length - 1
+            this._smokeWaitStart = Date.now()
+            this.startPoll()   // 刷新进来时也能继续跟踪进度
+          }
+        }
         // 冒烟直通车是后台线程，proto.status 不变；靠 work_log 里的完成标记判断结束，
         // 结束后停止轮询（原逻辑只在 isRunning 时 startPoll、从不 stop，页面会一直刷新）。
         if (this.smokeWaiting) {
@@ -691,6 +718,11 @@ export default {
             this.smokeWaiting = false
             this.stopPoll()
             this.$message.success('冒烟测试已生成完成')
+          } else if (this._smokeWaitStart && Date.now() - this._smokeWaitStart > 30 * 60 * 1000) {
+            // 后端线程异常退出时不会写「完成」标记，避免无限轮询
+            this.smokeWaiting = false
+            this.stopPoll()
+            this.$message.warning('冒烟生成超过 30 分钟未完成，已停止自动刷新，请查看工作日志确认后端状态')
           }
         } else if (!this.isRunning) {
           this.stopPoll()
@@ -915,7 +947,9 @@ export default {
           data: {},
         })
         this.smokeWaiting = true
-        this.$message.success('已提交全局冒烟测试生成，完成后列表自动刷新')
+        this._smokeWaitStart = Date.now()
+        // 重新生成期间先把旧清单标记为"过期"，避免用户把旧结果当成新结果
+        this.$message.success('已提交，正在后台生成（约 2-5 分钟），完成后会自动提示并刷新列表')
         // 切到「用例集合」页签并补拉全量详情（冒烟产物 smoke_json 轻量模式不返回），
         // 这样生成进度和结果能直接展示，不用用户手动切页签。
         this.activeTab = 'cases'
@@ -1065,6 +1099,7 @@ export default {
   }
   .smoke-block { margin-top: 18px; h4 { margin: 0 0 8px; }
     .smoke-meta { font-size: 13px; font-weight: normal; color: #909399; }
+    .smoke-time { margin-left: 10px; font-size: 12px; font-weight: normal; color: #b1b3b8; }
     .coverage-tag { margin-left: 10px; font-weight: normal; }
     .coverage-alert { margin-bottom: 8px; }
     .miss-item { font-size: 12px; line-height: 1.7; color: #606266; }
