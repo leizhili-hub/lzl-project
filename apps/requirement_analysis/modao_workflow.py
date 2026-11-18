@@ -5078,8 +5078,9 @@ class ModaoWorkflow:
             'truncated': total > len(all_cases),
             'by_module': [{'module': m, 'smoke_count': c} for m, c in by_module.items()],
             'requirement_coverage': coverage,
-            # 生成时间戳：前端据此显示「生成于 HH:MM」，解决"看不出有没有重新生成"
-            'generated_at': timezone.now().strftime('%Y-%m-%d %H:%M:%S'),
+            # 生成时间戳：前端据此显示「生成于 HH:MM」，解决"看不出有没有重新生成"。
+            # USE_TZ=True 时 timezone.now() 是 UTC，必须 localtime() 转 Asia/Shanghai。
+            'generated_at': timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S'),
         }
         if uncovered:
             overview['uncovered_modules'] = uncovered

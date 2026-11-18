@@ -386,7 +386,9 @@ export default {
               expected: inner.pass_criteria || inner.expected || '',
               sourceCanvas: inner._source_page || '',
               sourceCanvasId: inner._source_pid || null,
-              verifyPoint: inner.verify_point && inner.verify_point !== 'MAIN_FLOW' ? inner.verify_point : '',
+              // verify_point 带 P{页码}- 前缀是为了全局唯一，展示时去掉，避免干扰阅读
+              verifyPoint: inner.verify_point && inner.verify_point !== 'MAIN_FLOW'
+                ? String(inner.verify_point).replace(/^P\d+-/, '') : '',
             }
           })
         }
