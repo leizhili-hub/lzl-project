@@ -172,17 +172,25 @@
           </el-collapse>
 
           <div v-if="filteredSmoke.length" class="smoke-block">
-            <h4>冒烟测试用例<span v-if="smokeMeta.has" class="smoke-meta">（共 {{ filteredSmoke.length }} 条<template v-if="smokeMeta.suggested"> / AI 建议 {{ smokeMeta.suggested }} 条</template>）</span>
-              <span v-if="smokeMeta.generatedAt" class="smoke-time">生成于 {{ smokeMeta.generatedAt }}</span>
-              <el-tag v-if="smokeMeta.coverage" size="small" effect="plain" class="coverage-tag"
-                :type="smokeMeta.coverage.missing.length ? 'warning' : 'success'">
-                本次变更点覆盖 {{ smokeMeta.coverage.covered }}<template v-if="smokeMeta.coverage.total">/{{ smokeMeta.coverage.total }}</template>
-              </el-tag>
-              <el-tag v-if="smokeMeta.coverage && smokeMeta.coverage.kept" size="small" type="info"
-                effect="plain" class="coverage-tag">
-                清单内保留 {{ smokeMeta.coverage.kept }} 个需求点
-              </el-tag>
-            </h4>
+            <div class="smoke-head">
+              <h4>冒烟测试用例<span v-if="smokeMeta.has" class="smoke-meta">（共 {{ filteredSmoke.length }} 条<template v-if="smokeMeta.suggested"> / AI 建议 {{ smokeMeta.suggested }} 条</template>）</span>
+                <span v-if="smokeMeta.generatedAt" class="smoke-time">生成于 {{ smokeMeta.generatedAt }}</span>
+                <span v-if="smokeMeta.editedAt" class="smoke-time">最后编辑 {{ smokeMeta.editedAt }}</span>
+                <el-tag v-if="smokeMeta.coverage" size="small" effect="plain" class="coverage-tag"
+                  :type="smokeMeta.coverage.missing.length ? 'warning' : 'success'">
+                  本次变更点覆盖 {{ smokeMeta.coverage.covered }}<template v-if="smokeMeta.coverage.total">/{{ smokeMeta.coverage.total }}</template>
+                </el-tag>
+                <el-tag v-if="smokeMeta.coverage && smokeMeta.coverage.kept" size="small" type="info"
+                  effect="plain" class="coverage-tag">
+                  清单内保留 {{ smokeMeta.coverage.kept }} 个需求点
+                </el-tag>
+              </h4>
+              <div class="smoke-head-actions">
+                <el-button size="small" type="primary" plain :loading="exportingSmoke" @click="exportSmokeZentao">
+                  📥 导出到禅道 (CSV·UTF-8)
+                </el-button>
+              </div>
+            </div>
             <el-alert v-if="smokeMeta.coverage && smokeMeta.coverage.missing.length" type="warning"
               :closable="false" show-icon class="coverage-alert"
               :title="`${smokeMeta.coverage.missing.length} 个需求点未被冒烟覆盖，建议补充普通用例或人工确认`">
@@ -213,7 +221,16 @@
               <el-table-column label="来源画布" width="160" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.sourceCanvas }}</template>
               </el-table-column>
+              <el-table-column label="操作" width="140" align="center" fixed="right">
+                <template #default="{ row }">
+                  <el-button size="small" type="primary" plain :disabled="!canEditSmoke" @click="openSmokeEdit(row)">修改</el-button>
+                  <el-button size="small" type="danger" plain :disabled="!canEditSmoke" @click="deleteSmokeCase(row)">删除</el-button>
+                </template>
+              </el-table-column>
             </el-table>
+            <div v-if="!canEditSmoke" class="smoke-edit-hint">
+              ⚠️ 当前为画布级历史冒烟产物，逐条删除 / 修改需先重新生成任务级冒烟清单；导出功能不受影响。
+            </div>
           </div>
         </div>
       </el-tab-pane>
@@ -293,6 +310,28 @@
           @saved="onArtifactSaved" />
       </div>
     </el-drawer>
+
+    <!-- 冒烟用例逐条编辑（写回 prototype.smoke_json，覆盖式保存） -->
+    <el-dialog v-model="smokeEditVisible" title="✏️ 修改冒烟用例" width="660px"
+      :close-on-click-modal="false">
+      <el-form label-width="90px" size="small">
+        <el-form-item label="用例标题">
+          <el-input v-model="smokeEditForm.title" placeholder="这一步要执行的动作" />
+        </el-form-item>
+        <el-form-item label="测试步骤">
+          <el-input v-model="smokeEditForm.steps" type="textarea" :rows="4"
+            placeholder="用 → 连接的操作串，例如：用 vivo 渠道会员账号登录 → 观察是否进入引导" />
+        </el-form-item>
+        <el-form-item label="预期结果">
+          <el-input v-model="smokeEditForm.expected" type="textarea" :rows="3"
+            placeholder="走通后看到什么：去向页面 / 弹出的内容 / 数据结果，可判定" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button size="small" @click="smokeEditVisible = false">取消</el-button>
+        <el-button size="small" type="primary" :loading="savingSmoke" @click="saveSmokeEdit">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -330,6 +369,13 @@ export default {
       smokeWaiting: false,
       _smokeWaitStart: 0,
       _smokeDoneMark: 0,
+      // 冒烟清单逐条编辑 / 导出（写回 smoke_json，覆盖式保存）
+      exportingSmoke: false,
+      savingSmoke: false,
+      smokeEditVisible: false,
+      // 指向 proto.smoke_json.smoke_testcases 的原始下标，避免按画布筛选后定位错行
+      smokeEditIndex: -1,
+      smokeEditForm: { title: '', steps: '', expected: '' },
     }
   },
   computed: {
@@ -338,6 +384,14 @@ export default {
     },
     filteredSmoke() {
       return this.allSmoke.filter(c => this.caseFilter === 'all' || c.sourceCanvasId === this.caseFilter)
+    },
+    // 只有任务级全局清单（proto.smoke_json）支持逐条删除 / 修改：
+    // 画布级 page_smoke_json 是历史产物，写回路径不同，仅开放导出。
+    hasGlobalSmoke() {
+      return !!this.globalSmoke
+    },
+    canEditSmoke() {
+      return this.hasGlobalSmoke && !this.smokeWaiting && !this.busy
     },
     groupedCases() {
       const map = new Map()
@@ -378,12 +432,19 @@ export default {
       try {
         const g = JSON.parse((this.proto && this.proto.smoke_json) || '{}')
         if (Array.isArray(g.smoke_testcases) && g.smoke_testcases.length) {
-          return g.smoke_testcases.map(tc => {
+          return g.smoke_testcases.map((tc, i) => {
             const inner = tc.testcase || tc
             return {
+              // 原始下标：删除/修改要精确写回 smoke_json 的对应元素，
+              // 不能按展示序号定位（按画布筛选后序号会错位）。
+              _rawIndex: i,
               title: inner.title || inner.name || inner.case_name || '',
               steps: inner.test_steps || inner.steps || '',
               expected: inner.pass_criteria || inner.expected || '',
+              // 导出禅道 CSV 需要的附加字段（编辑时不展示，但必须原样保留）
+              module: inner.module || tc.module || '',
+              priority: inner.priority || tc.priority || 'P0',
+              precondition: inner.precondition || tc.precondition || '',
               sourceCanvas: inner._source_page || '',
               sourceCanvasId: inner._source_pid || null,
               // verify_point 带 P{页码}- 前缀是为了全局唯一，展示时去掉，避免干扰阅读
@@ -428,6 +489,7 @@ export default {
               suggested: Number(ov.suggested_count) || 0,
               truncated: !!ov.truncated,
               generatedAt: ov.generated_at || '',
+              editedAt: ov.last_edited_at || '',
               coverage: c ? {
                 total: Number(c.total_points) || 0,
                 covered: Number(c.covered_points) || 0,
@@ -920,6 +982,165 @@ export default {
         return false
       }
     },
+    // ---------- 冒烟清单：逐条删除 / 修改 / 导出到禅道 ----------
+    _nowText() {
+      const d = new Date()
+      const p = n => String(n).padStart(2, '0')
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
+        `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+    },
+    _readSmokeDoc() {
+      // 返回完整 doc（保留 smoke_overview）+ 原始用例数组。
+      // 只重写 smoke_testcases，其余字段（生成时间、覆盖率、变更点清单）原样保留。
+      const doc = JSON.parse((this.proto && this.proto.smoke_json) || '{}')
+      const cases = Array.isArray(doc.smoke_testcases) ? doc.smoke_testcases : null
+      if (!cases) throw new Error('冒烟产物结构异常，请重新生成后再编辑')
+      return { doc, cases }
+    },
+    _syncSmokeOverview(doc, cases) {
+      const ov = doc.smoke_overview || (doc.smoke_overview = {})
+      ov.final_count = cases.length
+      ov.total_smoke = cases.length
+      ov.last_edited_at = this._nowText()
+      // 保留的需求点按实际清单重算，避免删完还显示旧的「清单内保留 N 个需求点」
+      const vps = [...new Set(cases.map(tc =>
+        (tc.testcase || tc).verify_point || tc.verify_point)
+        .filter(v => v && v !== 'MAIN_FLOW'))].sort()
+      if (ov.requirement_coverage) {
+        ov.requirement_coverage.kept_points = vps.length
+        ov.requirement_coverage.kept_ids = vps
+      }
+      return doc
+    },
+    async _persistSmoke(doc) {
+      // 复用已有的通用产物编辑接口：field=smoke_json 在后端 EDITABLE_FIELDS 白名单里。
+      // 全程无新增后端接口、无数据库字段变更（零迁移）。
+      const value = JSON.stringify(doc)
+      await request({
+        url: `${this.base()}/${this.protoId}/edit/`,
+        method: 'patch',
+        data: { field: 'smoke_json', value },
+      })
+      // 本地同步一份让 computed 立即重算；切到用例集合后 _fullLoaded=true，
+      // 后续轮询走全量接口，拉回来的是服务端同一份新值，不会把清单刷掉。
+      this.proto.smoke_json = value
+    },
+    openSmokeEdit(row) {
+      if (!this.canEditSmoke) return
+      this.smokeEditIndex = row._rawIndex
+      this.smokeEditForm = {
+        title: row.title || '',
+        steps: row.steps || '',
+        expected: row.expected || '',
+      }
+      this.smokeEditVisible = true
+    },
+    async saveSmokeEdit() {
+      const f = this.smokeEditForm
+      if (!f.title.trim()) {
+        this.$message.warning('用例标题不能为空')
+        return
+      }
+      this.savingSmoke = true
+      try {
+        const { doc, cases } = this._readSmokeDoc()
+        const tc = cases[this.smokeEditIndex]
+        if (!tc) throw new Error('定位不到该用例，请刷新页面后重试')
+        const target = tc.testcase || tc
+        target.title = f.title.trim()
+        target.test_steps = f.steps.trim()
+        target.pass_criteria = f.expected.trim()
+        // 清掉同义旧字段，避免展示时又读回旧值
+        delete target.name; delete target.case_name
+        delete target.steps; delete target.expected
+        if (tc.testcase) {
+          tc.title = target.title
+          tc.test_steps = target.test_steps
+          tc.pass_criteria = target.pass_criteria
+        }
+        this._syncSmokeOverview(doc, cases)
+        await this._persistSmoke(doc)
+        this.smokeEditVisible = false
+        this.$message.success('已保存修改，冒烟清单已更新')
+      } catch (e) {
+        this.$message.error('保存失败：' + (e.response?.data?.detail || e.message))
+      } finally {
+        this.savingSmoke = false
+      }
+    },
+    async deleteSmokeCase(row) {
+      if (!this.canEditSmoke) return
+      try {
+        await this.$confirm(
+          `确定删除冒烟用例「${String(row.title || '未命名用例').slice(0, 40)}」吗？` +
+          '删除后不可撤销（重新生成冒烟会覆盖整份清单）。',
+          '删除冒烟用例',
+          { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+        )
+      } catch (e) {
+        return
+      }
+      this.savingSmoke = true
+      try {
+        const { doc, cases } = this._readSmokeDoc()
+        const idx = row._rawIndex
+        if (idx == null || !cases[idx]) throw new Error('定位不到该用例，请刷新页面后重试')
+        cases.splice(idx, 1)
+        this._syncSmokeOverview(doc, cases)
+        await this._persistSmoke(doc)
+        this.$message.success('已删除，冒烟清单已更新')
+      } catch (e) {
+        this.$message.error('删除失败：' + (e.response?.data?.detail || e.message))
+      } finally {
+        this.savingSmoke = false
+      }
+    },
+    async exportSmokeZentao() {
+      const list = this.filteredSmoke || []
+      if (!list.length) {
+        this.$message.warning('当前没有可导出的冒烟用例')
+        return
+      }
+      this.exportingSmoke = true
+      try {
+        // 复用后端 export-smoke-zentao：POST 用例列表 → 禅道标准 12 列 CSV。
+        // 导出当前筛选结果（与页面所见一致）；UTF-8 带 BOM，Windows Excel 打开不乱码。
+        const cases = list.map(r => ({
+          title: r.title || '',
+          steps: r.steps || '',
+          expected: r.expected || '',
+          module: r.module || '',
+          priority: r.priority || 'P0',
+          precondition: r.precondition || '',
+          sourceCanvas: r.sourceCanvas || '',
+        }))
+        const res = await request({
+          url: `${this.base()}/${this.protoId}/export-smoke-zentao/`,
+          method: 'post',
+          data: { cases, format: 'csv', encode: 'utf-8' },
+          responseType: 'blob',
+        })
+        const rawTitle = (this.proto && this.proto.title) || (`任务#${this.protoId}`)
+        const safeTitle = String(rawTitle).replace(/[\\/:*?"<>|]/g, '_')
+        const fileName = `${safeTitle}_冒烟用例_禅道_UTF8.csv`
+        const url = window.URL.createObjectURL(res.data)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = fileName
+        document.body.appendChild(a)
+        a.click()
+        document.body.removeChild(a)
+        window.URL.revokeObjectURL(url)
+        this.$message({
+          type: 'success', duration: 6000, showClose: true,
+          message: `已导出 ${cases.length} 条 → ${fileName}（UTF-8）。禅道「导入CSV」时编码请选 UTF-8。`,
+        })
+      } catch (e) {
+        this.$message.error('导出失败：' + (e.response?.data?.detail || e.message))
+      } finally {
+        this.exportingSmoke = false
+      }
+    },
     async runTaskSmokeDirect() {
       // 任务级冒烟直通车：对整个需求链接生成一份全局冒烟清单（≤60 条，不落单画布产物）
       if (this.busy) return
@@ -1099,13 +1320,17 @@ export default {
     margin-bottom: 12px;
     .cases-count { color: #606266; font-size: 13px; }
   }
-  .smoke-block { margin-top: 18px; h4 { margin: 0 0 8px; }
+  .smoke-block { margin-top: 18px;
+    .smoke-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+    h4 { margin: 0; display: flex; align-items: center; flex-wrap: wrap; }
+    .smoke-head-actions { flex-shrink: 0; }
     .smoke-meta { font-size: 13px; font-weight: normal; color: #909399; }
     .smoke-time { margin-left: 10px; font-size: 12px; font-weight: normal; color: #b1b3b8; }
     .coverage-tag { margin-left: 10px; font-weight: normal; }
     .coverage-alert { margin-bottom: 8px; }
     .miss-item { font-size: 12px; line-height: 1.7; color: #606266; }
     .vp-tag { margin-left: 6px; }
+    .smoke-edit-hint { margin-top: 6px; font-size: 12px; color: #909399; }
   }
   .canvas-detail {
     .detail-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
