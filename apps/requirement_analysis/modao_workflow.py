@@ -45,6 +45,11 @@ logger = logging.getLogger(__name__)
 # ---------- 冒烟用例后处理常量（纯代码常量，不落库，规避数据库迁移）----------
 # 冒烟条数硬上限：AI 自评条数（suggested_count）仅作建议，后端统一截断到该值
 SMOKE_MAX_COUNT = 60
+# 精选触发线 / 精选目标：候选超过 45 条就做一轮精选，目标压到 40 条。
+# 只靠 60 硬上限不够——实测 58 条候选里「新增标题」「糖果换算」「贴纸已获取/未获取样式」
+# 各重复了 2~3 次，AI 不会主动合并近义用例，必须给它一个明确的目标条数。
+SMOKE_CURATE_TRIGGER = 45
+SMOKE_TARGET_COUNT = 40
 # 非冒烟场景关键词：命中 title/steps/预期 的用例直接剔除（正向口径兜底 + 用户指定过滤项）
 # 用户指定：UI适配、机型适配；其余为保证「主流程正向 + 关键分支取正向面」口径的异常类词
 SMOKE_NEGATIVE_KEYWORDS = [
@@ -54,6 +59,8 @@ SMOKE_NEGATIVE_KEYWORDS = [
     # '异常' 单字面太容易误伤：「动效正常播放」「无异常」都会命中，
     # 改用更具体的异常场景表述
     '异常场景', '异常提示', '异常处理', '异常分支',
+    # 空状态/无数据：属于负向，冒烟只跑正向
+    '空状态', '从未运动', '无运动记录', '不足 20',
 ]
 # 本次需求变更语义词：只有含这些词的需求点才算「本次变更」，才要求冒烟覆盖。
 # 用户口径（2026-11-18）：冒烟只验证本次需求改动的功能，产品既有逻辑不写。
@@ -66,6 +73,46 @@ SMOKE_CHANGE_KEYWORDS = [
 ]
 # 单画布补漏条数上限：避免为凑覆盖率把条数撑爆（用户要求一个功能一条链路）
 SMOKE_GAPFILL_MAX_PER_PAGE = 2
+
+# 纯 UI 表现类关键词（用户口径 2026-11-18）：冒烟只验功能走通与交互逻辑，不做 UI 校对。
+# 动效/位置/视觉类用例一律剔除——实测「进度条加载完成后下方内容区域放大缩小动效保持不变」
+# 「加载完成时下方内容区域固定不动」这类纯动效校验占了名额，却没验证任何功能。
+# ⚠️ 不要放「动画」：「播放糖果动画及震动」是用户认可的交互结果（进入详情页的正向反馈），
+#    必须保留；只剔除「动效保持/位置固定/布局跳变」这类纯视觉判定。
+SMOKE_UI_ONLY_KEYWORDS = [
+    '放大缩小动效', '动效保持', '动效一致', '动效还原', '动效正常',
+    '位置固定', '固定不动', '布局跳变', '无位移', '不抖动',
+    '视觉还原', '样式一致', '颜色一致', '字体', '对齐', '间距',
+    '图标大小', '文案排版', '分页指示器',
+]
+# 命中 UI 词但同时含以下业务结果词 → 说明是链路用例（UI 只是预期的一部分），保留
+SMOKE_UI_ONLY_EXEMPT = ['进入', '跳转', '保存', '相册', '获取', '登录', '数据']
+
+# 整块不写冒烟的画布（用户口径：引导页只有页面 UI 动效，不含功能主链路）。
+# 例：P14「引导」的两个需求点都是进度条/放大缩小动效，写进冒烟纯占名额。
+SMOKE_SKIP_PAGES = ['引导']
+
+# 分享/保存类流程的「正向终点」标志：存图成功、相册可见
+SMOKE_SHARE_SAVE_KEYWORDS = ['保存图片', '保存到相册', '存入相册', '相册', '长图']
+# 分享类流程的「退出动作」：取消/关闭弹窗不属于功能走通
+SMOKE_SHARE_EXIT_KEYWORDS = ['取消']
+
+# 既有逻辑「噪声」词：这些才是本次需求无关的通用回归用例（登录页验证码流程、
+# 分流需求的另一侧、协议勾选），prune 只剔这些。
+# ⚠️ 不能用"verify_point 不是变更点就删"——链路必经步骤（登录、进入页面、
+# 点开始训练）本来就落在既有逻辑点上，一刀切会把链路砍断（实测 P2/P3 整块清空，
+# 贴纸分享链路的「分享→保存图片」也被删掉，只剩「打开相册」这一步）。
+SMOKE_EXISTING_NOISE_KEYWORDS = [
+    '非会员', '一键登录', '获取验证码', '验证码登录', '勾选', '注册账号',
+    '页面结构', 'UI 走查', '元素罗列',
+]
+
+# 负向语义需求点：空状态/异常态的描述不算「必须覆盖的变更点」。
+# 例：P2「空状态不展示糖果」含"不展示"会被判为变更点，补漏硬补一条空状态用例，
+# 又被正向过滤剔掉，最终该画布 0 条 + 覆盖率永远缺 1。
+SMOKE_NON_POSITIVE_POINT_KEYWORDS = [
+    '空状态', '无数据', '为空', '无权限', '断网', '超时', '加载失败',
+]
 
 
 # ---------- 阶段耗时埋点（写文件，不依赖 Django 日志配置）----------
@@ -4703,14 +4750,21 @@ class ModaoWorkflow:
     def _change_points(self, points):
         """筛出「本次需求变更点」——冒烟只需要覆盖这些。
 
+        先排除负向语义点（空状态/无数据/断网等）：这类点写不进正向冒烟，
+        留着只会让补漏硬补一条、又被正向过滤剔掉，覆盖率永远缺口。
         回退策略：一个变更点都没有时（摘要全是描述性文字），
         退化为批注明示点；仍没有则取前 3 个点，避免完全失去校验。
         """
-        changes = [p for p in (points or []) if p.get('is_change')]
+        def _positive(p):
+            text = p.get('text') or ''
+            return not any(k in text for k in SMOKE_NON_POSITIVE_POINT_KEYWORDS)
+
+        pool = [p for p in (points or []) if _positive(p)]
+        changes = [p for p in pool if p.get('is_change')]
         if changes:
             return changes
-        annotated = [p for p in (points or []) if '批注' in (p.get('source_type') or '')]
-        return annotated or (points or [])[:3]
+        annotated = [p for p in pool if '批注' in (p.get('source_type') or '')]
+        return annotated or pool[:3]
 
     def _point_keywords(self, text):
         """把需求点文本切成可用于软匹配的特征片段。
@@ -4843,6 +4897,18 @@ class ModaoWorkflow:
             logger.warning('[冒烟补漏] LLM 调用失败，跳过补漏: %s', e)
             return 0
 
+    def _ui_only_hit(self, text):
+        """判定是否「纯 UI 表现」用例：命中 UI 关键词且不含任何业务结果词。
+
+        返回命中的关键词（用于日志），否则 None。
+        """
+        hit = next((k for k in SMOKE_UI_ONLY_KEYWORDS if k in text), None)
+        if not hit:
+            return None
+        if any(b in text for b in SMOKE_UI_ONLY_EXEMPT):
+            return None
+        return hit
+
     def _smoke_post_process(self, smoke_json, page_name=''):
         """冒烟用例后处理：正向性过滤 + 去重 + 排序 + 60 条硬截断 + 元数据回填。
 
@@ -4866,13 +4932,18 @@ class ModaoWorkflow:
         except (TypeError, ValueError):
             suggested = len(cases)
 
-        kept, seen, filtered_negative = [], set(), 0
+        kept, seen, filtered_negative, filtered_ui = [], set(), 0, 0
         for tc in cases:
             text = f"{tc.get('title', '')} {tc.get('test_steps', '')} {tc.get('pass_criteria', '')}"
             hit = next((k for k in SMOKE_NEGATIVE_KEYWORDS if k in text), None)
             if hit:
                 filtered_negative += 1
                 self._log(f'  [冒烟后处理] 剔除非冒烟场景用例（命中「{hit}」）：{tc.get("title", "?")}')
+                continue
+            ui_hit = self._ui_only_hit(text)
+            if ui_hit:
+                filtered_ui += 1
+                self._log(f'  [冒烟后处理] 剔除纯 UI 动效/视觉用例（命中「{ui_hit}」）：{tc.get("title", "?")}')
                 continue
             key = str(tc.get('id') or tc.get('title') or '')
             if key and key in seen:
@@ -4894,26 +4965,32 @@ class ModaoWorkflow:
             'total_smoke': len(kept),
             'truncated': truncated,
             'filtered_negative': filtered_negative,
+            'filtered_ui': filtered_ui,
         })
         if uncovered:
             overview['uncovered_modules'] = uncovered
         smoke_json['smoke_overview'] = overview
         smoke_json['smoke_testcases'] = kept
-        if truncated or filtered_negative:
+        if truncated or filtered_negative or filtered_ui:
             self._log(f'  [冒烟后处理] {page_name}：AI 建议 {suggested} 条，实际保留 {len(kept)} 条'
-                      f'（过滤非冒烟场景 {filtered_negative} 条' +
+                      f'（过滤非冒烟场景 {filtered_negative} 条、纯 UI 动效 {filtered_ui} 条' +
                       (f'，超上限截断，未覆盖模块：{"、".join(uncovered)}' if truncated else '') + '）')
         return smoke_json
 
     def _smoke_prune_existing(self, smoke_json, points, page_name=''):
-        """剔除「验证本次需求未涉及的既有逻辑」的用例（硬性兜底）。
+        """剔除「本次需求无关的通用回归」用例（保守模式，只删噪声）。
 
-        用户口径（2026-11-18）：冒烟只验证本次需求变更，产品既有能力不写。
-        AI 即使被提示也常顺带写上既有功能（如登录页的通用登录成功、非会员走引导、
-        返回一键登录），所以这里按 verify_point 绑定关系强制过滤：
-        - verify_point 命中变更点 → 保留
-        - verify_point 为 MAIN_FLOW / 空 → 保留（主链路串联）
-        - verify_point 指向既有逻辑点 → 剔除
+        用户口径（2026-11-18 修订）：冒烟要按真实链路一步步走，链路必经步骤
+        （登录、进入页面、点开始训练）本身就落在既有逻辑点上——如果按
+        「verify_point 不是变更点就删」一刀切，链路会被砍断：
+        实测 P2 累计燃烧、P3 累计最多动作两个画布整块清空，
+        「点击贴纸弹窗的【分享】并保存图片」也被删掉，只剩「打开相册」一条孤立步骤。
+
+        现在只剔除同时满足两条的用例：
+        - verify_point 指向非变更点（不是本次改动）
+        - 标题/步骤命中 SMOKE_EXISTING_NOISE_KEYWORDS（验证码流程、非会员分流、
+          协议勾选等通用回归噪声）
+        其余一律保留，保证链路连通。
         """
         change_ids = {p['id'] for p in self._change_points(points)}
         cases = smoke_json.get('smoke_testcases') or []
@@ -4922,12 +4999,14 @@ class ModaoWorkflow:
             if not isinstance(tc, dict):
                 continue
             vp = str(tc.get('verify_point') or '').strip()
-            if vp and vp != 'MAIN_FLOW' and vp not in change_ids:
+            text = f"{tc.get('title', '')} {tc.get('test_steps', '')} {tc.get('pass_criteria', '')}"
+            noise = next((k for k in SMOKE_EXISTING_NOISE_KEYWORDS if k in text), None)
+            if vp and vp != 'MAIN_FLOW' and vp not in change_ids and noise:
                 dropped.append(tc)
             else:
                 kept.append(tc)
         if dropped:
-            self._log(f'  [冒烟过滤] {page_name}：剔除 {len(dropped)} 条验证既有逻辑的用例'
+            self._log(f'  [冒烟过滤] {page_name}：剔除 {len(dropped)} 条通用回归噪声用例'
                       f'（{"、".join(str(t.get("title"))[:24] for t in dropped[:3])}）')
             ov = smoke_json.get('smoke_overview') or {}
             ov['pruned_existing'] = len(dropped)
@@ -4966,6 +5045,7 @@ class ModaoWorkflow:
         self._log(f'开始冒烟直通车生成（{len(pages)} 个画布，' +
                   (f'全局限额 {SMOKE_MAX_COUNT} 条' if task_level else f'上限 {SMOKE_MAX_COUNT} 条/画布') + '）...')
         generated, skipped, all_cases = 0, [], []
+        skipped_ui = []
         all_points, all_missing = [], []
         for p in pages:
             if TERMINATE_REQUESTED.get(self.prototype.id):
@@ -4975,6 +5055,10 @@ class ModaoWorkflow:
             if not (p.page_summary or '').strip():
                 skipped.append(p.page_name)
                 self._log(f'  ⏭ 跳过画布 [{p.page_name}]：尚未完成阶段1结构化，请先运行结构化')
+                continue
+            if task_level and any(k in (p.page_name or '') for k in SMOKE_SKIP_PAGES):
+                skipped_ui.append(f'P{p.page_no} {p.page_name}')
+                self._log(f'  ⏭ 跳过画布 [{p.page_name}]：引导页只含页面 UI 动效，按冒烟口径不写')
                 continue
             self._log(f'  ▶ 冒烟直通车 [{p.page_name}] ...')
             prompt = render_prompt(P4_SMOKE_DIRECT, requirement_yaml=p.page_summary)
@@ -5016,6 +5100,11 @@ class ModaoWorkflow:
                             tc['verify_point'] = f'P{p.page_no}-{vp}'
                         tc['_source_pid'] = p.id
                         tc['_source_page'] = f'P{p.page_no} {p.page_name}'
+                        # 跨画布执行顺序：各画布内部序号都从 1 起，直接全局排序会交错成
+                        # P2#1、P3#1、P4#1、P4#2……（画布间不可比）。按页码加权压平，
+                        # 登录画布提到最前——真实执行总是先登录再走业务链路。
+                        tc['execution_order'] = self._flat_exec_order(
+                            p.page_no, p.page_name, tc.get('execution_order'))
                 all_cases.extend(cases)
             else:
                 p.page_smoke_json = json.dumps(smoke_json, ensure_ascii=False)
@@ -5028,8 +5117,24 @@ class ModaoWorkflow:
         if task_level and all_cases:
             self._curate_global_smoke(all_cases, points=all_points, missing_points=all_missing)
         self._log(f'冒烟直通车完成：处理 {generated} 个画布' +
-                  (f'，跳过未结构化 {len(skipped)} 个（{"、".join(skipped)}）' if skipped else ''))
-        return {'generated': generated, 'skipped': skipped}
+                  (f'，跳过未结构化 {len(skipped)} 个（{"、".join(skipped)}）' if skipped else '') +
+                  (f'，跳过纯 UI 引导画布 {len(skipped_ui)} 个（{"、".join(skipped_ui)}）' if skipped_ui else ''))
+        return {'generated': generated, 'skipped': skipped, 'skipped_ui': skipped_ui}
+
+    @staticmethod
+    def _flat_exec_order(page_no, page_name, inner):
+        """把「画布内序号」压平成可跨画布比较的全局执行序。
+
+        各画布内部 execution_order 都从 1 起，直接全局排序会交错成
+        P2#1、P3#1、P4#1、P4#2……（画布间不可比）。按页码加权后，同一画布的
+        步骤连续排列；登录画布提到最前——真实执行总是先登录再走业务链路。
+        """
+        try:
+            n = int(inner or 0)
+        except (TypeError, ValueError):
+            n = 0
+        base = -100000 if '登录' in (page_name or '') else (page_no or 0) * 1000
+        return base + n
 
     def _balanced_pick(self, cases, limit):
         """按画布均衡截断：先保证每个画布至少 1 条，再按原顺序补足到 limit。
@@ -5060,6 +5165,88 @@ class ModaoWorkflow:
         dropped = [tc for tc in cases if id(tc) not in picked_ids]
         return kept, dropped
 
+    def _smoke_converge_share(self, cases):
+        """分享类流程收敛：让「分享」只保留保存成功的正向终点，不写取消退出。
+
+        用户口径（2026-11-18）：两个分享用例都是「点取消」，取消属于关闭弹窗的退出动作，
+        不是功能走通，冒烟应收在「保存图片 → 相册可查看」上。两步兜底：
+        1) 同模块内已有「保存图片/相册」终点用例 → 剔除该模块的取消类用例；
+        2) 全局取消类用例仍多于 1 条 → 只留执行序最靠前的一条，其余剔除。
+        """
+        def _text(tc):
+            return f"{tc.get('title', '')} {tc.get('test_steps', '')}"
+
+        def _is_exit(tc):
+            t = _text(tc)
+            return (any(k in t for k in SMOKE_SHARE_EXIT_KEYWORDS)
+                    and not any(k in t for k in SMOKE_SHARE_SAVE_KEYWORDS))
+
+        save_modules = {str(tc.get('module') or '') for tc in cases
+                        if any(k in _text(tc) for k in SMOKE_SHARE_SAVE_KEYWORDS)}
+        kept, dropped = [], []
+        for tc in cases:
+            if str(tc.get('module') or '') in save_modules and _is_exit(tc):
+                dropped.append(tc)
+                continue
+            kept.append(tc)
+
+        exits = sorted([tc for tc in kept if _is_exit(tc)],
+                       key=lambda t: t.get('execution_order')
+                       if isinstance(t.get('execution_order'), int) else 9999)
+        if len(exits) > 1:
+            drop_ids = {id(t) for t in exits[1:]}
+            dropped.extend([t for t in kept if id(t) in drop_ids])
+            kept = [t for t in kept if id(t) not in drop_ids]
+
+        if dropped:
+            self._log(f'  [冒烟收敛] 分享链路剔除 {len(dropped)} 条取消类退出用例'
+                      f'（{"、".join(str(t.get("title"))[:20] for t in dropped[:3])}）')
+        return kept
+
+    def _smoke_dedup_similar(self, cases):
+        """同画布 + 同一验证点 + 标题高度相似 → 合并成一条。
+
+        实测 AI 会把同一块数据写成两条且精选时不听劝：
+        「查看健身日历下方新增标题」/「进入健身日历查看下方板块」都只在验标题；
+        「核对糖果换算数量」/「核对固定换算说明文案」是同一处文案。
+        这里用标题字符集 Jaccard ≥ 0.55 判近义，保留预期更完整的那条。
+
+        ⚠️ 必须先按 verify_point 分组再比：否则「点击【有氧】标签」和「点击【全身】标签」
+        只差 2 个字，会被误合，丢掉一个需求点。verify_point 为空的不参与比对。
+        """
+        def _chars(s):
+            return set(re.sub(r'[\s\W_]+', '', str(s or '')))
+
+        kept, merged = [], 0
+        for tc in cases:
+            vp = str(tc.get('verify_point') or '').strip()
+            dup = None
+            if vp:
+                for k in kept:
+                    if k.get('_source_page') != tc.get('_source_page'):
+                        continue
+                    if str(k.get('verify_point') or '').strip() != vp:
+                        continue
+                    a, b = _chars(k.get('title')), _chars(tc.get('title'))
+                    if not a or not b:
+                        continue
+                    # 用「短标题被长标题覆盖的比例」而不是 Jaccard：两种说法往往字数不等
+                    # （「查看新增标题」vs「进入页面查看下方板块」），Jaccard 会低估相似度。
+                    if len(a & b) / min(len(a), len(b)) >= 0.65:
+                        dup = k
+                        break
+            if dup is None:
+                kept.append(tc)
+                continue
+            merged += 1
+            if len(str(tc.get('pass_criteria') or '')) > len(str(dup.get('pass_criteria') or '')):
+                for field in ('title', 'test_steps', 'pass_criteria', 'scene_data'):
+                    if tc.get(field):
+                        dup[field] = tc[field]
+        if merged:
+            self._log(f'  [冒烟收敛] 合并 {merged} 条近义重复用例（同画布同验证点、标题相似）')
+        return kept
+
     def _curate_global_smoke(self, all_cases, points=None, missing_points=None):
         """任务级冒烟全局统筹：候选合并 → 超上限时 LLM 精选（失败回退按序截断）→ 写全局 smoke_json。
 
@@ -5068,24 +5255,29 @@ class ModaoWorkflow:
         「生成阶段就没覆盖」与「被 60 条上限砍掉」。
         """
         points = points or []
+        # 分享链路收敛：取消类退出用例让位给「保存图片→相册可见」的正向终点
+        all_cases = self._smoke_converge_share(all_cases)
+        # 近义去重：同一验证点被写成两条（同一块数据两种说法）只留一条
+        all_cases = self._smoke_dedup_similar(all_cases)
         total = len(all_cases)
         # 截断前的覆盖情况：代表生成能力上限（候选阶段是否覆盖了所有需求点）
         covered_before, missing_before = self._smoke_coverage(all_cases, points) if points else ({}, [])
-        if total > SMOKE_MAX_COUNT:
-            # 最多两轮精选：AI 可能一次压不到 60（实测 146 → 131），
-            # 第二轮把第一轮结果当候选再压一次，仍超时才交给均衡截断兜底。
+        if total > SMOKE_CURATE_TRIGGER:
+            # 最多两轮精选：AI 可能一次压不到目标值，第二轮把第一轮结果当候选再压一次，
+            # 仍超时才交给均衡截断兜底。
             candidates = all_cases
             curated = []
             for round_idx in range(2):
-                if len(candidates) <= SMOKE_MAX_COUNT:
+                if len(candidates) <= SMOKE_TARGET_COUNT:
                     break
                 compact = [{'id': tc.get('id'), 'source': tc.get('_source_page'),
                             'module': tc.get('module'), 'title': tc.get('title'),
-                            'type': tc.get('type'), 'verify_point': tc.get('verify_point')}
+                            'type': tc.get('type'), 'verify_point': tc.get('verify_point'),
+                            'expect': str(tc.get('pass_criteria') or '')[:60]}
                            for tc in candidates]
                 prompt = render_prompt(P4_SMOKE_CURATE,
                                        smoke_testcases_json=json.dumps(compact, ensure_ascii=False),
-                                       smoke_max_count=SMOKE_MAX_COUNT)
+                                       smoke_max_count=SMOKE_TARGET_COUNT)
                 try:
                     out = self._llm(self.analyzer_config, prompt, max_tokens=3000, temperature=0)
                     picked = _parse_yaml(_extract_block(out, 'yaml')) or {}
@@ -5106,18 +5298,21 @@ class ModaoWorkflow:
                         curated = []
                         break
                     curated = got
-                    if len(got) <= SMOKE_MAX_COUNT:
+                    if len(got) <= SMOKE_TARGET_COUNT:
                         break
-                    candidates = got          # 还超上限 → 用第一轮结果再压一轮
+                    candidates = got          # 还超目标 → 用第一轮结果再压一轮
                 except Exception as e:
                     logger.warning('[冒烟直通车] 第 %s 轮全局精选失败: %s', round_idx + 1, e)
                     curated = []
                     break
-            if curated and len(curated) > SMOKE_MAX_COUNT:
+            if curated and len(curated) > SMOKE_TARGET_COUNT:
                 self._log(f'  [全局统筹] 两轮精选后仍有 {len(curated)} 条，交给按画布均衡截断')
             if curated:
-                # 需求点保护：某 verify_point 在候选里有、精选后被全剔，补回执行序最靠前的一条，
-                # 避免 AI 精选时把「唯一验证某规则点」的用例优化掉
+                # 需求点保护：某 verify_point 在候选里有、精选后被全剔，补回一条，
+                # 避免 AI 精选时把「唯一验证某规则点」的用例优化掉。
+                # ⚠️ 必须有预算：实测 AI 精选 59→38（已达标），保护逻辑又补回 18 条
+                # 变回 56 条，等于把精选结果全部抵消。补回上限 = 目标条数 - 已选条数。
+                budget = max(0, SMOKE_TARGET_COUNT - len(curated))
                 keep_ids = {str(tc.get('id')) for tc in curated}
                 groups = {}
                 for tc in all_cases:
@@ -5125,21 +5320,33 @@ class ModaoWorkflow:
                     if vp and vp != 'MAIN_FLOW':
                         groups.setdefault(vp, []).append(tc)
                 restored = 0
-                min_order = min([tc.get('execution_order') for tc in curated
-                                 if isinstance(tc.get('execution_order'), int)] + [9999])
                 for vp, group in groups.items():
+                    if restored >= budget:
+                        break
                     if any(str(tc.get('id')) in keep_ids for tc in group):
                         continue
                     group.sort(key=lambda t: t.get('execution_order')
                                if isinstance(t.get('execution_order'), int) else 9999)
                     picked_one = group[0]
-                    # 排到最前面：保护用例不能被后续的 60 条截断再砍一次
-                    picked_one['execution_order'] = min_order - 1 - restored
+                    # 提到「本画布最前」而不是全局最前：既能在 _balanced_pick
+                    # 按画布均衡时保住该画布的这一条，又不会让链路中段步骤
+                    # 跑到清单第一行（早期实现用全局 min_order-1，顺序完全乱掉）。
+                    page = picked_one.get('_source_page')
+                    same_page_orders = [
+                        t.get('execution_order') for t in all_cases
+                        if t.get('_source_page') == page
+                        and isinstance(t.get('execution_order'), int)]
+                    if same_page_orders:
+                        picked_one['execution_order'] = min(same_page_orders) - 1
                     curated.append(picked_one)
                     keep_ids.add(str(picked_one.get('id')))
                     restored += 1
+                skipped_points = sum(1 for group in groups.values()
+                                     if not any(str(t.get('id')) in keep_ids for t in group))
                 if restored:
-                    self._log(f'  [全局统筹] 需求点保护：补回 {restored} 条唯一覆盖某需求点的用例')
+                    self._log(f'  [全局统筹] 需求点保护：补回 {restored} 条唯一覆盖某需求点的用例'
+                              + (f'（受 {SMOKE_TARGET_COUNT} 条预算限制，另有 {skipped_points} 个点未补）'
+                                 if skipped_points else ''))
                 self._log(f'  [全局统筹] LLM 从 {total} 条候选中精选 {len(curated)} 条')
                 all_cases = curated
             else:

@@ -327,28 +327,33 @@ modules:
         self.assertEqual(len(smoke['smoke_testcases']), 3)
 
     def test_curate_restores_dropped_verify_point(self):
-        """全局精选把某个需求点的用例全剔掉时，后端必须补回一条且不被截断砍掉。"""
+        """精选把某需求点的用例全剔掉时补回一条，但补回不得突破目标条数预算。
+
+        回归真实问题：AI 精选 59→38 已达标，保护逻辑又补回 18 条变 56 条，
+        把精选结果全部抵消。现在补回上限 = 目标条数 - 已选条数。
+        """
         import json as _json
         from types import SimpleNamespace
+        from apps.requirement_analysis.modao_workflow import SMOKE_TARGET_COUNT
         wf = self._wf()
         proto = SimpleNamespace(smoke_json='', save=lambda update_fields=None: None)
         wf.prototype = proto
-        # 候选必须超过 60 才会走 LLM 精选分支
         cases = [{'id': f'P1-SMOKE-{i:03d}', 'title': f'通用用例{i}', 'module': 'M',
-                  'execution_order': i, '_source_page': 'P1 登录'} for i in range(1, 66)]
-        cases.append({'id': 'P1-SMOKE-999', 'title': 'vivo渠道会员账号登录后不走引导',
-                      'module': 'M', 'execution_order': 99, '_source_page': 'P1 登录',
-                      'verify_point': 'M1-F004'})
-        # 让精选结果故意丢掉 F004 那条（只挑前 60 条通用用例）
-        lines = ['picked_ids:'] + [f'  - P1-SMOKE-{i:03d}' for i in range(1, 61)]
-        picked = chr(10).join(lines)
-        wf._llm = lambda cfg, prompt, **kw: '```yaml\n' + picked + '\n```'
+                  'execution_order': i, '_source_page': 'P1 登录'} for i in range(1, 51)]
+        # 12 个「唯一被某条用例验证」的需求点
+        for i in range(1, 13):
+            cases.append({'id': f'P1-PT-{i:03d}', 'title': f'规则点{i}', 'module': 'M',
+                          'execution_order': 100 + i, '_source_page': 'P1 登录',
+                          'verify_point': f'M1-F{i:03d}'})
+        # AI 精选只挑前 30 条通用用例，12 个需求点全丢
+        lines = ['picked_ids:'] + [f'  - P1-SMOKE-{i:03d}' for i in range(1, 31)]
+        wf._llm = lambda cfg, prompt, **kw: '```yaml\n' + chr(10).join(lines) + '\n```'
         wf._curate_global_smoke(cases)
         data = _json.loads(proto.smoke_json)
-        ids = [t['id'] for t in data['smoke_testcases']]
-        self.assertIn('P1-SMOKE-999', ids)
-        self.assertEqual(len(ids), 60)
-        self.assertEqual(data['smoke_overview']['requirement_coverage']['kept_ids'], ['M1-F004'])
+        self.assertEqual(len(data['smoke_testcases']), SMOKE_TARGET_COUNT,
+                         '补回后总条数必须停在上限，不能把精选结果抵消')
+        kept_ids = data['smoke_overview']['requirement_coverage']['kept_ids']
+        self.assertEqual(len(kept_ids), SMOKE_TARGET_COUNT - 30, '预算内能补几个点就补几个')
 
 
 class SmokeGlobalBalanceTests(SimpleTestCase):
@@ -442,41 +447,212 @@ class SmokeCurateRoundsTests(SimpleTestCase):
 
 
 class SmokePruneExistingTests(SimpleTestCase):
-    """既有逻辑过滤：只保留本次变更点的用例 + 主链路串联。
+    """通用回归噪声过滤（保守模式）。
 
-    回归真实问题：登录画布本次只改「会员不走引导」，AI 仍生成
-    「手机号验证码登录成功」「非会员走引导」「返回一键登录」三条既有逻辑用例。
+    历史教训：早期按「verify_point 不是变更点就删」的一刀切，把链路必经步骤
+    （登录、进入页面、点开始训练）全删了——实测 P2/P3 两个画布整块清空，
+    贴纸分享链路的「分享→保存图片」被删掉只剩「打开相册」一条孤立步骤。
+    现在只剔「验证码流程 / 非会员分流 / 协议勾选 / 页面结构罗列」这类噪声。
     """
 
-    def test_prune_keeps_only_change_points_and_main_flow(self):
+    def _wf(self):
         from apps.requirement_analysis.modao_workflow import ModaoWorkflow
         wf = ModaoWorkflow.__new__(ModaoWorkflow)
         wf._log = lambda *a, **k: None
+        return wf
+
+    def test_prune_only_drops_noise(self):
+        wf = self._wf()
         points = [
             {'id': 'M1-F001', 'text': '手机号验证码登录：输入手机号验证码点击登录', 'is_change': False},
             {'id': 'M1-F004', 'text': 'vivo 渠道会员账号不走引导', 'is_change': True},
             {'id': 'M1-F005', 'text': 'vivo 渠道非会员账号走引导', 'is_change': False},
         ]
         cases = [
-            {'id': 'A', 'title': '登录成功', 'verify_point': 'M1-F001'},
+            {'id': 'A', 'title': '输入手机号点击获取验证码', 'verify_point': 'M1-F001'},
             {'id': 'B', 'title': '会员不走引导', 'verify_point': 'M1-F004'},
             {'id': 'C', 'title': '非会员走引导', 'verify_point': 'M1-F005'},
             {'id': 'D', 'title': '主链路串联', 'verify_point': 'MAIN_FLOW'},
-            {'id': 'E', 'title': '无绑定用例'},
+            {'id': 'E', 'title': '进入登录页'},
+            {'id': 'F', 'title': '点击贴纸弹窗的分享并保存图片', 'verify_point': 'M1-F001'},
         ]
         out = wf._smoke_prune_existing(
             {'smoke_overview': {}, 'smoke_testcases': cases}, points, page_name='登录')
-        self.assertEqual([c['id'] for c in out['smoke_testcases']], ['B', 'D', 'E'])
+        ids = [c['id'] for c in out['smoke_testcases']]
+        self.assertEqual(ids, ['B', 'D', 'E', 'F'],
+                         '链路步骤（F）必须保留，只删验证码/非会员这类噪声')
         self.assertEqual(out['smoke_overview']['pruned_existing'], 2)
-        self.assertEqual(out['smoke_overview']['final_count'], 3)
 
     def test_no_prune_when_all_change(self):
-        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
-        wf = ModaoWorkflow.__new__(ModaoWorkflow)
-        wf._log = lambda *a, **k: None
+        wf = self._wf()
         points = [{'id': 'M1-F004', 'text': '会员账号不走引导', 'is_change': True}]
         cases = [{'id': 'B', 'verify_point': 'M1-F004'}]
         out = wf._smoke_prune_existing(
             {'smoke_overview': {}, 'smoke_testcases': cases}, points)
         self.assertEqual(len(out['smoke_testcases']), 1)
         self.assertNotIn('pruned_existing', out['smoke_overview'])
+
+
+class SmokeLinkStyleTests(SimpleTestCase):
+    """冒烟链路化口径（2026-11-18 用户口径）：
+
+    - 纯 UI 动效/位置类用例剔除（进度条动效、内容区域固定不动）
+    - 「播放糖果动画」这类交互反馈保留（不能一刀切过滤"动画"）
+    - 分享类流程收在「保存图片→相册可见」，「点击取消」退出用例让位
+    - 新装引导页整块不写冒烟
+    """
+
+    def _wf(self):
+        from apps.requirement_analysis.modao_workflow import ModaoWorkflow
+        wf = ModaoWorkflow.__new__(ModaoWorkflow)
+        wf._log = lambda *a, **k: None
+        return wf
+
+    # ---------- 纯 UI 动效过滤 ----------
+    def test_ui_animation_cases_filtered(self):
+        cases = [
+            {'id': 'A', 'module': '专属方案生成', 'execution_order': 1,
+             'title': '进度条加载完成时 → 下方内容区域固定不动',
+             'test_steps': '等待进度条加载至完成', 'pass_criteria': '下方内容区域位置固定不动，无位移'},
+            {'id': 'B', 'module': '专属方案生成', 'execution_order': 2,
+             'title': '进度条加载完成后 → 下方内容区域放大缩小动效保持不变',
+             'test_steps': '观察动效', 'pass_criteria': '放大缩小动效继续正常播放'},
+            {'id': 'C', 'module': '累计燃烧详情页', 'execution_order': 3,
+             'title': '点击累计燃烧卡片',
+             'test_steps': '进入健身日历 → 点击累计燃烧卡片',
+             'pass_criteria': '进入累计燃烧详情页，并播放糖果动画及震动'},
+        ]
+        out = self._wf()._smoke_post_process({'smoke_testcases': cases})
+        ids = [c['id'] for c in out['smoke_testcases']]
+        self.assertEqual(ids, ['C'], '纯动效用例应被剔除，且不能误伤"播放糖果动画"')
+        self.assertEqual(out['smoke_overview']['filtered_ui'], 2)
+
+    def test_ui_word_with_business_result_kept(self):
+        """命中 UI 词但同时有业务结果词的，视为链路用例保留。"""
+        cases = [{'id': 'A', 'module': '贴纸册', 'execution_order': 1,
+                  'title': '进入贴纸册页查看看板',
+                  'test_steps': '进入贴纸册 → 查看进度与贴纸样式一致',
+                  'pass_criteria': '进入贴纸册页面，展示已获得 X/Y 的数据'}]
+        out = self._wf()._smoke_post_process({'smoke_testcases': cases})
+        self.assertEqual(len(out['smoke_testcases']), 1)
+
+    # ---------- 分享链路收敛 ----------
+    def test_share_exit_dropped_when_save_exists(self):
+        cases = [
+            {'id': 'A', 'module': '健身成果分享', 'execution_order': 1,
+             'title': '点击分享面板的【保存图片】',
+             'test_steps': '点击底部分享 → 点击【保存图片】',
+             'pass_criteria': '保存成功，相册中可查看本次长图'},
+            {'id': 'B', 'module': '健身成果分享', 'execution_order': 2,
+             'title': '点击分享面板的【取消】',
+             'test_steps': '点击分享按钮 → 点击面板中的取消',
+             'pass_criteria': '分享面板关闭，停留在分享页'},
+        ]
+        kept = self._wf()._smoke_converge_share(cases)
+        self.assertEqual([c['id'] for c in kept], ['A'])
+
+    def test_share_keeps_only_one_exit_when_no_save(self):
+        """没有任何保存用例时，全局取消类最多保留 1 条（避免"两个分享都是取消"）。"""
+        cases = [
+            {'id': 'A', 'module': '贴纸分享', 'execution_order': 5,
+             'title': '点击分享页的【取消】', 'test_steps': '点击取消', 'pass_criteria': '返回上一页'},
+            {'id': 'B', 'module': '健身成果分享', 'execution_order': 2,
+             'title': '点击分享面板的【取消】', 'test_steps': '点击取消', 'pass_criteria': '关闭面板'},
+        ]
+        kept = self._wf()._smoke_converge_share(cases)
+        self.assertEqual([c['id'] for c in kept], ['B'], '应保留执行序最靠前的一条')
+
+    def test_share_non_exit_cases_untouched(self):
+        cases = [
+            {'id': 'A', 'module': '贴纸分享', 'execution_order': 1,
+             'title': '点击贴纸弹窗的【分享】', 'test_steps': '点击分享', 'pass_criteria': '弹出分享详情页'},
+        ]
+        self.assertEqual(len(self._wf()._smoke_converge_share(cases)), 1)
+
+    # ---------- 引导页整块跳过 ----------
+    def test_guide_page_in_skip_list(self):
+        from apps.requirement_analysis.modao_workflow import SMOKE_SKIP_PAGES
+        self.assertIn('引导', SMOKE_SKIP_PAGES)
+
+    # ---------- 跨画布执行顺序 ----------
+    def test_flat_exec_order_no_interleave(self):
+        """各画布序号都从 1 起，必须按页码加权，否则全局排序会交错成 P2#1、P3#1、P4#1。"""
+        wf = self._wf()
+        rows = [
+            ('P2', 2, wf._flat_exec_order(2, '累计燃烧详情页', 1)),
+            ('P2', 2, wf._flat_exec_order(2, '累计燃烧详情页', 2)),
+            ('P4', 4, wf._flat_exec_order(4, '全部动作', 1)),
+            ('P4', 4, wf._flat_exec_order(4, '全部动作', 2)),
+        ]
+        self.assertEqual([r[0] for r in sorted(rows, key=lambda r: r[2])], ['P2', 'P2', 'P4', 'P4'])
+
+    def test_flat_exec_order_puts_login_first(self):
+        wf = self._wf()
+        login = wf._flat_exec_order(15, '登录', 1)
+        normal = wf._flat_exec_order(1, '健身日历', 1)
+        self.assertLess(login, normal, '登录画布应排在所有业务画布之前')
+
+    def test_flat_exec_order_handles_gapfill_and_garbage(self):
+        wf = self._wf()
+        self.assertEqual(wf._flat_exec_order(3, 'x', 901), 3901)
+        self.assertEqual(wf._flat_exec_order(3, 'x', None), 3000)
+        self.assertEqual(wf._flat_exec_order(None, None, 'abc'), 0)
+
+    # ---------- 负向需求点不参与补漏 ----------
+    def test_change_points_excludes_negative_state(self):
+        """「空状态不展示糖果」含"不展示"会被判为变更点，但它写不进正向冒烟。"""
+        wf = self._wf()
+        points = [
+            {'id': 'M1-F005', 'text': '空状态不展示糖果', 'is_change': True, 'source_type': ''},
+            {'id': 'M1-F008', 'text': '单次训练计时动作封顶 70 次', 'is_change': True, 'source_type': ''},
+        ]
+        ids = [p['id'] for p in wf._change_points(points)]
+        self.assertEqual(ids, ['M1-F008'])
+
+    def test_change_points_fallback_filters_negative(self):
+        """没有任何变更词时回退取点，也不能把空状态点带进来。"""
+        wf = self._wf()
+        points = [
+            {'id': 'M1-F001', 'text': '进入页面无数据时展示占位图', 'is_change': False, 'source_type': ''},
+            {'id': 'M1-F002', 'text': '列表展示动作名称与次数', 'is_change': False, 'source_type': ''},
+        ]
+        ids = [p['id'] for p in wf._change_points(points)]
+        self.assertEqual(ids, ['M1-F002'])
+
+    # ---------- 近义去重 ----------
+    def test_dedup_similar_same_point_merged(self):
+        """同一画布同一验证点，标题两种说法（都在验新增标题）→ 合并保留预期更全的。"""
+        cases = [
+            {'id': 'A', 'module': '健身日历', '_source_page': 'P1 健身日历',
+             'verify_point': 'P1-M1-F002', 'title': '查看健身日历下方新增标题',
+             'pass_criteria': '标题可见', 'execution_order': 1},
+            {'id': 'B', 'module': '健身日历', '_source_page': 'P1 健身日历',
+             'verify_point': 'P1-M1-F002', 'title': '进入健身日历查看下方板块',
+             'pass_criteria': '原统计板块已换成三个卡片，卡片上方展示新增标题，三卡片均有数据',
+             'execution_order': 2},
+        ]
+        kept = self._wf()._smoke_dedup_similar(cases)
+        self.assertEqual(len(kept), 1)
+        self.assertIn('三个卡片', kept[0]['pass_criteria'], '应保留预期更完整的那条')
+
+    def test_dedup_similar_keeps_different_points(self):
+        """「有氧」和「全身」只差两个字，但属于不同需求点，不能合并。"""
+        cases = [
+            {'id': 'A', 'module': '部位标签', '_source_page': 'P12 部位标签',
+             'verify_point': 'P12-M1-F001', 'title': '点击器械动作分类的【有氧】标签',
+             'pass_criteria': '列表刷新为有氧动作'},
+            {'id': 'B', 'module': '部位标签', '_source_page': 'P12 部位标签',
+             'verify_point': 'P12-M1-F002', 'title': '点击器械类型分类的【全身】标签',
+             'pass_criteria': '列表刷新为全身动作'},
+        ]
+        self.assertEqual(len(self._wf()._smoke_dedup_similar(cases)), 2)
+
+    def test_dedup_similar_keeps_chain_steps(self):
+        """同画布不同步骤（分享→保存→看相册）标题不相似，不能被合并。"""
+        cases = [
+            {'id': 'A', '_source_page': 'P6 贴纸', 'verify_point': 'P6-M1-F004',
+             'title': '点击贴纸弹窗的【分享】', 'pass_criteria': '进入分享详情页'},
+            {'id': 'B', '_source_page': 'P6 贴纸', 'verify_point': 'P6-M1-F004',
+             'title': '点击分享详情页的【保存图片】', 'pass_criteria': '保存成功，相册可见'},
+        ]
+        self.assertEqual(len(self._wf()._smoke_dedup_similar(cases)), 2)
