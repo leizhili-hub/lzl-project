@@ -2276,7 +2276,8 @@ def _build_zentao_single_row(cases, case_title):
     """整份冒烟清单 → 禅道里的 **1 条用例**（纯函数，便于回归测试）。
 
     - 用例标题 = 导出文件名主名（调用方传入，保证「标题与文件名一致」）；
-    - 每条冒烟用例压成这条用例的一个步骤：`序号. 【画布】用例标题：动作链`；
+    - 每条冒烟用例压成这条用例的一个步骤：`序号. 用例标题：动作链`，
+      **不带画布前缀**（禅道步骤列只留可执行内容，画布归属不写进步骤）；
     - 预期与步骤逐行对应，写该条冒烟用例的通过标准；
     - 前置条件写清「共 N 条冒烟用例、覆盖 M 个画布」，即这个标题下的条数概况。
     """
@@ -2291,9 +2292,8 @@ def _build_zentao_single_row(cases, case_title):
         if canvas and canvas not in canvases:
             canvases.append(canvas)
         action, expectation = _case_step_and_expected(c)
-        prefix = f'【{canvas}】' if canvas else ''
         text = f'{title}：{action}' if action and action != title else title
-        steps.append(f'{i}. {prefix}{text}')
+        steps.append(f'{i}. {text}')
         exps.append(f'{i}. {expectation}' if expectation else f'{i}.')
 
     precondition = (f'共 {len(cases)} 条冒烟用例，覆盖 {len(canvases)} 个画布；'

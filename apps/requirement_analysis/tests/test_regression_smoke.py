@@ -1165,10 +1165,14 @@ class ZentaoSingleCaseTests(SimpleTestCase):
         self.assertEqual(len(exps), 3)
         self.assertEqual([s.split('.')[0] for s in steps], ['1', '2', '3'])
         self.assertEqual([e.split('.')[0] for e in exps], ['1', '2', '3'])
-        # 步骤带画布和用例标题，预期是该条的通过标准
-        self.assertIn('【P15 登录】', steps[0])
+        # 步骤只留「用例标题：动作链」，不带【画布】前缀；预期是该条的通过标准
+        self.assertNotIn('【', steps[0])
+        self.assertNotIn('P15 登录', steps[0])
         self.assertIn('vivo 渠道会员账号完成登录', steps[0])
         self.assertIn('直接进入 APP 首页', exps[0])
+        for s in steps:
+            self.assertNotIn('P6 健身日历', s)
+            self.assertNotIn('【', s)
 
     def test_precondition_shows_count(self):
         """标题下要能看到条数：前置条件写「共 N 条，覆盖 M 个画布」。"""

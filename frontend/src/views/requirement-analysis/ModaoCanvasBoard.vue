@@ -186,18 +186,9 @@
                 </el-tag>
               </h4>
               <div class="smoke-head-actions">
-                <el-dropdown trigger="click" @command="exportSmokeZentao">
-                  <el-button size="small" type="primary" plain :loading="exportingSmoke">
-                    📥 导出到禅道 (CSV) ▾
-                  </el-button>
-                  <template #dropdown>
-                    <el-dropdown-menu>
-                      <el-dropdown-item command="single">合并成 1 条用例（标题=文件名，UTF-8）</el-dropdown-item>
-                      <el-dropdown-item command="single-gbk">合并成 1 条用例（GBK）</el-dropdown-item>
-                      <el-dropdown-item divided command="multi">每条冒烟单独 1 条用例（UTF-8）</el-dropdown-item>
-                    </el-dropdown-menu>
-                  </template>
-                </el-dropdown>
+                <el-button size="small" type="primary" plain :loading="exportingSmoke" @click="exportSmokeZentao">
+                  📥 导出到禅道 (CSV·UTF-8)
+                </el-button>
               </div>
             </div>
             <el-alert v-if="smokeMeta.coverage && smokeMeta.coverage.missing.length" type="warning"
@@ -1132,10 +1123,7 @@ export default {
         this.savingSmoke = false
       }
     },
-    async exportSmokeZentao(cmd = 'single') {
-      if (typeof cmd !== 'string') cmd = 'single'
-      const single = cmd !== 'multi'
-      const encode = cmd === 'single-gbk' ? 'gbk' : 'utf-8'
+    async exportSmokeZentao() {
       const list = this.filteredSmoke || []
       if (!list.length) {
         this.$message.warning('当前没有可导出的冒烟用例')
@@ -1144,8 +1132,8 @@ export default {
       this.exportingSmoke = true
       try {
         // 复用后端 export-smoke-zentao：POST 用例列表 → 禅道导入字段的 CSV。
-        // single：整份冒烟压成 1 条用例，标题=文件名；multi：每条冒烟 1 条用例。
-        // 文件不带 BOM（带 BOM 禅道会判「没有数据」）。
+        // 固定口径：整份冒烟压成 1 条用例（标题=文件名，UTF-8 无 BOM），
+        // 不带 BOM 是因为带 BOM 禅道会把首列表头读成 "\ufeff用例标题"、整批判「没有数据」。
         const cases = list.map(r => ({
           title: r.title || '',
           steps: r.steps || '',
@@ -1161,17 +1149,10 @@ export default {
         const res = await request({
           url: `${this.base()}/${this.protoId}/export-smoke-zentao/`,
           method: 'post',
-          data: {
-            cases, format: 'csv', encode,
-            layout: single ? 'single' : 'multi',
-            case_title: single ? caseName : '',
-          },
+          data: { cases, format: 'csv', encode: 'utf-8', layout: 'single', case_title: caseName },
           responseType: 'blob',
         })
-        const suffix = encode === 'gbk' ? 'GBK' : 'UTF8'
-        const fileName = single
-          ? `${caseName}.csv`
-          : `${safeTitle}_冒烟用例_禅道_${suffix}.csv`
+        const fileName = `${caseName}.csv`
         const url = window.URL.createObjectURL(res.data)
         const a = document.createElement('a')
         a.href = url
@@ -1182,10 +1163,8 @@ export default {
         window.URL.revokeObjectURL(url)
         this.$message({
           type: 'success', duration: 8000, showClose: true,
-          message: single
-            ? `已导出 1 条用例「${caseName}」→ ${fileName}，内含 ${cases.length} 个步骤。` +
-              `禅道导入时编码选 ${suffix === 'GBK' ? 'GBK' : 'UTF-8'}，并选好所属模块。`
-            : `已导出 ${cases.length} 条独立用例 → ${fileName}。禅道导入时编码选 ${suffix === 'GBK' ? 'GBK' : 'UTF-8'}。`,
+          message: `已导出 1 条用例「${caseName}」→ ${fileName}，内含 ${cases.length} 个步骤。` +
+            `禅道导入时编码选 UTF-8，并选好所属模块。`,
         })
       } catch (e) {
         this.$message.error('导出失败：' + (e.response?.data?.detail || e.message))
