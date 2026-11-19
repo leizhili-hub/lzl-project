@@ -1130,3 +1130,62 @@ class ZentaoExportFormatTests(SimpleTestCase):
         self.assertFalse(any('\r' in c for c in cells))
         self.assertEqual(cells[0], '用例标题')
         self.assertEqual(cells[8], '带BOM标题')
+
+
+class ZentaoSingleCaseTests(SimpleTestCase):
+    """整份冒烟压成禅道里的 1 条用例：标题=文件名，每条冒烟一个步骤。"""
+
+    CASES = [
+        {'title': 'vivo 渠道会员账号完成登录', 'sourceCanvas': 'P15 登录',
+         'steps': '用 vivo 渠道会员账号完成登录', 'expected': '直接进入 APP 首页，不出现引导'},
+        {'title': '查看健身日历新增标题', 'sourceCanvas': 'P6 健身日历',
+         'steps': '进入健身日历查看新增标题', 'expected': '标题展示在三卡片板块上方'},
+        {'title': '点击累计燃烧卡片进入详情页', 'sourceCanvas': 'P6 健身日历',
+         'steps': '点击累计燃烧卡片', 'expected': '进入详情页且总卡路里一致'},
+    ]
+
+    def _row(self, cases=None, title='轻练1.2.4_冒烟测试'):
+        from apps.requirement_analysis.modao_views import _build_zentao_single_row
+        headers, rows = _build_zentao_single_row(self.CASES if cases is None else cases, title)
+        return headers, (dict(zip(headers, rows[0])) if rows else None)
+
+    def test_only_one_row(self):
+        """整份清单只能产出 1 条用例，标题就是文件名主名。"""
+        headers, row = self._row()
+        self.assertEqual(headers.count('用例标题'), 1)
+        self.assertEqual(row['用例标题'], '轻练1.2.4_冒烟测试')
+        self.assertEqual(row['用例类型'], '功能测试')
+        self.assertEqual(row['适用阶段'], '冒烟测试阶段')
+
+    def test_each_smoke_case_is_one_step(self):
+        _, row = self._row()
+        steps = row['步骤'].split('\n')
+        exps = row['预期'].split('\n')
+        self.assertEqual(len(steps), 3)
+        self.assertEqual(len(exps), 3)
+        self.assertEqual([s.split('.')[0] for s in steps], ['1', '2', '3'])
+        self.assertEqual([e.split('.')[0] for e in exps], ['1', '2', '3'])
+        # 步骤带画布和用例标题，预期是该条的通过标准
+        self.assertIn('【P15 登录】', steps[0])
+        self.assertIn('vivo 渠道会员账号完成登录', steps[0])
+        self.assertIn('直接进入 APP 首页', exps[0])
+
+    def test_precondition_shows_count(self):
+        """标题下要能看到条数：前置条件写「共 N 条，覆盖 M 个画布」。"""
+        _, row = self._row()
+        self.assertIn('共 3 条冒烟用例', row['前置条件'])
+        self.assertIn('2 个画布', row['前置条件'])
+
+    def test_existing_step_numbering_not_duplicated(self):
+        """步骤里本来带「1. 2.」的，压进一个步骤时要去掉旧序号，避免 '1. 1. xxx'。"""
+        _, row = self._row([{
+            'title': 'A', 'sourceCanvas': 'P1', 'steps': '1. 打开页面\n2. 点击按钮',
+            'expected': '1. 页面正常',
+        }])
+        step = row['步骤'].split('\n')[0]
+        self.assertEqual(step.count('1.'), 1)
+        self.assertIn('打开页面 → 点击按钮', step)
+
+    def test_empty_cases_produce_no_row(self):
+        headers, row = self._row([])
+        self.assertIsNone(row)

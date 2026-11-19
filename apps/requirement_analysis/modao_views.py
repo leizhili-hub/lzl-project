@@ -2249,6 +2249,62 @@ def _build_zentao_rows(cases):
     return list(ZENTAO_IMPORT_HEADERS), rows
 
 
+_STEP_NO_RE = re.compile(r'^\s*\d+\s*[.、)．]\s*')
+
+
+def _case_step_and_expected(c):
+    """取单条冒烟用例的「动作链」与「最终结果」，去掉已有序号，便于压进一个步骤。"""
+    raw_steps = c.get('stepsList') or c.get('steps') or c.get('test_steps') or []
+    if isinstance(raw_steps, list):
+        items = [str(s).strip() for s in raw_steps if str(s).strip()]
+    else:
+        items = [s.strip() for s in re.split(r'\r?\n', str(raw_steps)) if s.strip()]
+    items = [_STEP_NO_RE.sub('', s).strip() for s in items]
+    items = [s for s in items if s]
+
+    raw_exp = c.get('expected') or ''
+    if isinstance(raw_exp, list):
+        exps = [str(e).strip() for e in raw_exp if str(e).strip()]
+    else:
+        exps = [e.strip() for e in re.split(r'\r?\n', str(raw_exp)) if e.strip()]
+    exps = [_STEP_NO_RE.sub('', e).strip() for e in exps]
+    exps = [e for e in exps if e]
+    return ' → '.join(items), '；'.join(exps)
+
+
+def _build_zentao_single_row(cases, case_title):
+    """整份冒烟清单 → 禅道里的 **1 条用例**（纯函数，便于回归测试）。
+
+    - 用例标题 = 导出文件名主名（调用方传入，保证「标题与文件名一致」）；
+    - 每条冒烟用例压成这条用例的一个步骤：`序号. 【画布】用例标题：动作链`；
+    - 预期与步骤逐行对应，写该条冒烟用例的通过标准；
+    - 前置条件写清「共 N 条冒烟用例、覆盖 M 个画布」，即这个标题下的条数概况。
+    """
+    headers = list(ZENTAO_IMPORT_HEADERS)
+    if not cases:
+        return headers, []
+
+    steps, exps, canvases = [], [], []
+    for i, c in enumerate(cases, 1):
+        title = (c.get('title') or '').strip() or '未命名冒烟用例'
+        canvas = (c.get('sourceCanvas') or c.get('module') or '').strip()
+        if canvas and canvas not in canvases:
+            canvases.append(canvas)
+        action, expectation = _case_step_and_expected(c)
+        prefix = f'【{canvas}】' if canvas else ''
+        text = f'{title}：{action}' if action and action != title else title
+        steps.append(f'{i}. {prefix}{text}')
+        exps.append(f'{i}. {expectation}' if expectation else f'{i}.')
+
+    precondition = (f'共 {len(cases)} 条冒烟用例，覆盖 {len(canvases)} 个画布；'
+                    f'按步骤顺序逐条执行，每步对应一条冒烟场景。')
+    row = [
+        (case_title or '冒烟测试').strip(), '', '1', '功能测试', '冒烟测试阶段',
+        precondition, '\n'.join(steps), '\n'.join(exps),
+    ]
+    return headers, [row]
+
+
 @api_view(['POST', 'GET'])
 def modao_export_smoke_zentao(request, pk):
     """导出冒烟用例为禅道导入格式（支持 CSV UTF-8 / GBK 及 Excel）。"""
@@ -2262,15 +2318,21 @@ def modao_export_smoke_zentao(request, pk):
     cases = None
     encode = 'utf-8'
     fmt = 'csv'
+    layout = 'single'          # single=整份冒烟压成 1 条用例；multi=每条冒烟 1 条用例
+    case_title = ''
 
     if request.method == 'POST':
         data = request.data or {}
         cases = data.get('cases')
         encode = (data.get('encode') or 'utf-8').lower()
         fmt = (data.get('format') or 'csv').lower()
+        layout = (data.get('layout') or 'single').lower()
+        case_title = data.get('case_title') or ''
     else:
         encode = (request.GET.get('encode') or 'utf-8').lower()
         fmt = (request.GET.get('format') or 'csv').lower()
+        layout = (request.GET.get('layout') or 'single').lower()
+        case_title = request.GET.get('case_title') or ''
 
     if not cases:
         cases = []
@@ -2293,9 +2355,17 @@ def modao_export_smoke_zentao(request, pk):
                 except Exception:
                     pass
 
-    headers, rows = _build_zentao_rows(cases)
-
     safe_title = re.sub(r'[\\/:*?"<>|]', '_', (proto.title or f'proto_{pk}').strip()) or f'proto_{pk}'
+
+    single = layout != 'multi'
+    if single:
+        # 标题与文件名保持完全一致，导入禅道后看到的就是文件主名
+        case_name = (case_title or '').strip() or f'{safe_title}_冒烟测试'
+        case_name = re.sub(r'[\\/:*?"<>|]', '_', case_name)
+        headers, rows = _build_zentao_single_row(cases, case_name)
+    else:
+        case_name = ''
+        headers, rows = _build_zentao_rows(cases)
 
     if fmt == 'xlsx':
         wb = openpyxl.Workbook()
@@ -2306,20 +2376,22 @@ def modao_export_smoke_zentao(request, pk):
             ws.append(r)
         out = io.BytesIO()
         wb.save(out)
-        filename = f"{safe_title}_冒烟用例_禅道.xlsx"
+        filename = (f"{case_name}.xlsx" if single else f"{safe_title}_冒烟用例_禅道.xlsx")
         resp = HttpResponse(out.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         resp['Content-Disposition'] = f'attachment; filename="{urllib.parse.quote(filename)}"; filename*=UTF-8\'\'{urllib.parse.quote(filename)}'
         return resp
     else:
         content = _render_zentao_csv(headers, rows, encode)
-        if encode == 'gbk':
+        charset = 'gbk' if encode == 'gbk' else 'utf-8'
+        if single:
+            # 单条用例：文件名就是用例标题，禅道导入后「标题」列即文件主名
+            filename = f"{case_name}.csv"
+        elif encode == 'gbk':
             filename = f"{safe_title}_冒烟用例_禅道_GBK.csv"
-            charset = 'gbk'
         else:
             # 禅道导入必须 UTF-8 无 BOM：带 BOM 时第一列表头会读成 "\ufeff用例标题"，
             # 匹配不上必填字段，整批被判无效并弹「没有数据」。
             filename = f"{safe_title}_冒烟用例_禅道_UTF8.csv"
-            charset = 'utf-8'
 
         resp = HttpResponse(content, content_type=f'text/csv; charset={charset}')
         resp['Content-Disposition'] = f'attachment; filename="{urllib.parse.quote(filename)}"; filename*=UTF-8\'\'{urllib.parse.quote(filename)}'
