@@ -2161,6 +2161,69 @@ def modao_import_xmind(request, pk):
         'requirement_summary': new_yaml,
     })
 
+ZENTAO_IMPORT_HEADERS = ['用例标题', '所属模块', '优先级', '用例类型',
+                         '适用阶段', '前置条件', '步骤', '预期']
+
+
+def _build_zentao_rows(cases):
+    """把冒烟用例转成禅道「导入 CSV」可直接读取的行（纯函数，便于回归测试）。
+
+    禅道导入规则（官方文档）：
+    - 「用例标题」「用例类型」必填，缺任一项整条会被静默忽略；
+    - 「步骤」「预期」必须每行以「序号.」开头，且**按行一一对应**——
+      没有对应步骤的预期无效，预期行数少于步骤时会丢步骤，必须补空行对齐；
+    - 「类型可选值列表」「阶段可选值列表」是禅道导出模板自带的提示列，
+      不属于导入字段，带进文件会被当成额外数据列。
+    - 「所属模块」要带 (#ID) 才能精确命中已有模块；这里没有 ID 可带，
+      只写模块路径，禅道侧未匹配到时该字段落空，不会影响整条导入。
+    """
+    pri_map = {'P0': '1', 'P1': '2', 'P2': '3', 'P3': '4'}
+    rows = []
+    for c in cases:
+        canvas = (c.get('sourceCanvas') or '').strip()
+        mod = (c.get('module') or '').strip()
+        if canvas and mod:
+            module_path = f"/{mod}" if mod.startswith(canvas) else f"/{canvas}/{mod}"
+        else:
+            module_path = f"/{canvas or mod or '冒烟用例'}"
+
+        title = (c.get('title') or '').strip() or '未命名冒烟用例'
+        precondition = (c.get('precondition') or '').strip()
+
+        raw_steps = c.get('stepsList') or c.get('steps') or []
+        if isinstance(raw_steps, list):
+            step_items = [str(s).strip() for s in raw_steps if str(s).strip()]
+        else:
+            step_items = [s.strip() for s in re.split(r'\r?\n', str(raw_steps)) if s.strip()]
+        if not step_items:
+            # 步骤为空时用标题兜底：禅道里没有步骤的用例无法执行
+            step_items = [title]
+        steps_text = '\n'.join(f'{i + 1}. {s}' for i, s in enumerate(step_items))
+
+        raw_exp = c.get('expected') or ''
+        if isinstance(raw_exp, list):
+            exp_items = [str(e).strip() for e in raw_exp if str(e).strip()]
+        else:
+            exp_items = [e.strip() for e in re.split(r'\r?\n', str(raw_exp)) if e.strip()]
+        n = len(step_items)
+        if len(exp_items) == n:
+            pass
+        elif len(exp_items) == 1 and n > 1:
+            # 只有一条「整条用例的最终结果」→ 对齐到最后一步，前面留空
+            exp_items = [''] * (n - 1) + exp_items
+        else:
+            exp_items = (exp_items + [''] * n)[:n]
+        expected_text = '\n'.join(
+            f'{i + 1}. {exp_items[i]}' if exp_items[i] else f'{i + 1}.'
+            for i in range(n))
+
+        rows.append([
+            title, module_path, pri_map.get(c.get('priority'), '1'),
+            '功能测试', '冒烟测试阶段', precondition, steps_text, expected_text,
+        ])
+    return list(ZENTAO_IMPORT_HEADERS), rows
+
+
 @api_view(['POST', 'GET'])
 def modao_export_smoke_zentao(request, pk):
     """导出冒烟用例为禅道导入格式（支持 CSV UTF-8 / GBK 及 Excel）。"""
@@ -2205,51 +2268,7 @@ def modao_export_smoke_zentao(request, pk):
                 except Exception:
                     pass
 
-    headers = [
-        '所属模块', '用例标题', '前置条件', '步骤', '预期',
-        '关键词', '优先级', '用例类型', '适用阶段', '',
-        '类型可选值列表', '阶段可选值列表'
-    ]
-    type_options = "功能测试\n性能测试\n配置相关\n安装部署\n安全相关\n接口测试\n单元测试\n其他"
-    stage_options = "单元测试阶段\n功能测试阶段\n集成测试阶段\n系统测试阶段\n冒烟测试阶段\n版本验证阶段"
-    pri_map = {'P0': '1', 'P1': '2', 'P2': '3', 'P3': '4'}
-
-    rows = []
-    for idx, c in enumerate(cases):
-        canvas = (c.get('sourceCanvas') or '').strip()
-        mod = (c.get('module') or '').strip()
-        if canvas and mod:
-            if mod.startswith(canvas):
-                module_path = f"/{mod}"
-            else:
-                module_path = f"/{canvas}/{mod}"
-        else:
-            module_path = f"/{canvas or mod or '冒烟用例'}"
-
-        title = (c.get('title') or '未命名冒烟用例').strip()
-        precondition = (c.get('precondition') or '').strip()
-
-        steps = c.get('stepsList') or c.get('steps') or []
-        if isinstance(steps, list):
-            steps_text = '\n'.join(f"{i+1}. {s}" for i, s in enumerate(steps))
-        else:
-            steps_text = str(steps).strip()
-
-        expected = c.get('expected') or ''
-        if isinstance(expected, list):
-            expected_text = '\n'.join(f"{i+1}. {e}" for i, e in enumerate(expected))
-        else:
-            expected_text = str(expected).strip()
-
-        priority = pri_map.get(c.get('priority'), '1')
-        ref_type = type_options if idx == 0 else ''
-        ref_stage = stage_options if idx == 0 else ''
-
-        rows.append([
-            module_path, title, precondition, steps_text, expected_text,
-            '冒烟用例', priority, '功能测试', '冒烟测试阶段', '',
-            ref_type, ref_stage
-        ])
+    headers, rows = _build_zentao_rows(cases)
 
     safe_title = re.sub(r'[\\/:*?"<>|]', '_', (proto.title or f'proto_{pk}').strip()) or f'proto_{pk}'
 

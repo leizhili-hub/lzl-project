@@ -1047,3 +1047,57 @@ class SmokeScopeTests(SimpleTestCase):
                        if l.strip().startswith('wf = _build_wf(')]
         self.assertEqual(len(build_lines), 1)
         self.assertNotIn('page_ids=', build_lines[0])
+
+
+class ZentaoExportFormatTests(SimpleTestCase):
+    """导出的 CSV 必须能被禅道「导入 CSV」直接吃下。
+
+     官方规则：标题/类型必填（缺了整条静默忽略）；步骤与预期每行带「序号.」
+    且按行一一对应（行数不齐会丢步骤）；「类型可选值列表/阶段可选值列表」
+    不是导入字段，混进文件会被当成额外数据列。
+    """
+
+    def _rows(self, cases):
+        from apps.requirement_analysis.modao_views import _build_zentao_rows
+        return _build_zentao_rows(cases)
+
+    def test_headers_are_zentao_import_fields(self):
+        headers, _ = self._rows([])
+        self.assertEqual(headers, ['用例标题', '所属模块', '优先级', '用例类型',
+                                   '适用阶段', '前置条件', '步骤', '预期'])
+        for junk in ('类型可选值列表', '阶段可选值列表', ''):
+            self.assertNotIn(junk, headers)
+
+    def test_steps_and_expected_are_numbered(self):
+        headers, rows = self._rows([{
+            'title': '会员账号完成登录', 'steps': '输入手机号 → 点击登录',
+            'expected': '进入 APP 首页', 'module': '登录',
+            'sourceCanvas': 'P15 登录', 'priority': 'P0',
+        }])
+        row = dict(zip(headers, rows[0]))
+        self.assertEqual(row['用例标题'], '会员账号完成登录')
+        self.assertEqual(row['步骤'], '1. 输入手机号 → 点击登录')
+        self.assertEqual(row['预期'], '1. 进入 APP 首页')
+        self.assertEqual(row['用例类型'], '功能测试')
+        self.assertEqual(row['适用阶段'], '冒烟测试阶段')
+        self.assertEqual(row['优先级'], '1')
+        self.assertEqual(row['前置条件'], '')
+        self.assertEqual(row['所属模块'], '/P15 登录/登录')
+
+    def test_expected_lines_align_with_steps(self):
+        """多行步骤 + 单条最终结果：结果要落在最后一步，前面留空占位。"""
+        headers, rows = self._rows([{
+            'title': 'A', 'steps': '第一步\n第二步\n第三步', 'expected': '最终结果',
+        }])
+        row = dict(zip(headers, rows[0]))
+        self.assertEqual(row['步骤'].split('\n'), ['1. 第一步', '2. 第二步', '3. 第三步'])
+        self.assertEqual(row['预期'].split('\n'), ['1.', '2.', '3. 最终结果'])
+
+    def test_blank_title_and_steps_get_fallback(self):
+        """标题/类型必填、步骤不能空，否则禅道会静默忽略整条。"""
+        headers, rows = self._rows([{'title': '   ', 'steps': '', 'expected': ''}])
+        row = dict(zip(headers, rows[0]))
+        self.assertTrue(row['用例标题'].strip())
+        self.assertEqual(row['用例类型'], '功能测试')
+        self.assertEqual(row['步骤'], '1. 未命名冒烟用例')
+        self.assertEqual(row['预期'], '1.')
