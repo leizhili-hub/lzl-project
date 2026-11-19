@@ -2165,6 +2165,37 @@ ZENTAO_IMPORT_HEADERS = ['用例标题', '所属模块', '优先级', '用例类
                          '适用阶段', '前置条件', '步骤', '预期']
 
 
+def _zt_cell(value):
+    """单元格净化：去掉 BOM 残留与首尾空白，内部换行统一成 \\n。
+
+    禅道解析器对 \\r 和 BOM 很敏感，混进去会导致行错位或整批判空。
+    """
+    text = '' if value is None else str(value)
+    text = text.replace('\ufeff', '').replace('\r\n', '\n').replace('\r', '\n')
+    return text.strip()
+
+
+def _render_zentao_csv(headers, rows, encode='utf-8'):
+    """渲染成 CSV 字节。**刻意不带 BOM**。
+
+    禅道导入时若读到 UTF-8 BOM（EF BB BF），第一列表头会变成 "\\ufeff用例标题"，
+    与「用例标题」这个必填字段匹配不上，整批数据被判为无效，页面直接弹「没有数据」。
+    Excel 打开需要 BOM 是另一件事，导入禅道必须无 BOM。
+    """
+    import csv
+    import io
+
+    out = io.StringIO()
+    writer = csv.writer(out, quoting=csv.QUOTE_ALL, lineterminator='\r\n')
+    writer.writerow([_zt_cell(h) for h in headers])
+    for r in rows:
+        writer.writerow([_zt_cell(c) for c in r])
+    text = out.getvalue()
+    if (encode or '').lower() == 'gbk':
+        return text.encode('gbk', errors='replace')
+    return text.encode('utf-8')
+
+
 def _build_zentao_rows(cases):
     """把冒烟用例转成禅道「导入 CSV」可直接读取的行（纯函数，便于回归测试）。
 
@@ -2174,19 +2205,13 @@ def _build_zentao_rows(cases):
       没有对应步骤的预期无效，预期行数少于步骤时会丢步骤，必须补空行对齐；
     - 「类型可选值列表」「阶段可选值列表」是禅道导出模板自带的提示列，
       不属于导入字段，带进文件会被当成额外数据列。
-    - 「所属模块」要带 (#ID) 才能精确命中已有模块；这里没有 ID 可带，
-      只写模块路径，禅道侧未匹配到时该字段落空，不会影响整条导入。
+    - 「所属模块」必须带 (#模块ID) 才能命中；我们拿不到禅道内部 ID，写死路径会
+      让整批行因「所属模块不存在」被跳过（这也是「没有数据」的常见诱因），
+      所以这里**留空**，由禅道导入页面上选择的模块统一接收。
     """
     pri_map = {'P0': '1', 'P1': '2', 'P2': '3', 'P3': '4'}
     rows = []
     for c in cases:
-        canvas = (c.get('sourceCanvas') or '').strip()
-        mod = (c.get('module') or '').strip()
-        if canvas and mod:
-            module_path = f"/{mod}" if mod.startswith(canvas) else f"/{canvas}/{mod}"
-        else:
-            module_path = f"/{canvas or mod or '冒烟用例'}"
-
         title = (c.get('title') or '').strip() or '未命名冒烟用例'
         precondition = (c.get('precondition') or '').strip()
 
@@ -2218,7 +2243,7 @@ def _build_zentao_rows(cases):
             for i in range(n))
 
         rows.append([
-            title, module_path, pri_map.get(c.get('priority'), '1'),
+            title, '', pri_map.get(c.get('priority'), '1'),
             '功能测试', '冒烟测试阶段', precondition, steps_text, expected_text,
         ])
     return list(ZENTAO_IMPORT_HEADERS), rows
@@ -2286,20 +2311,13 @@ def modao_export_smoke_zentao(request, pk):
         resp['Content-Disposition'] = f'attachment; filename="{urllib.parse.quote(filename)}"; filename*=UTF-8\'\'{urllib.parse.quote(filename)}'
         return resp
     else:
-        out = io.StringIO()
-        writer = csv.writer(out, quoting=csv.QUOTE_ALL, lineterminator='\r\n')
-        writer.writerow(headers)
-        for r in rows:
-            writer.writerow(r)
-        csv_str = out.getvalue()
-
+        content = _render_zentao_csv(headers, rows, encode)
         if encode == 'gbk':
-            content = csv_str.encode('gbk', errors='replace')
             filename = f"{safe_title}_冒烟用例_禅道_GBK.csv"
             charset = 'gbk'
         else:
-            # UTF-8 带 BOM，兼容禅道 UTF-8 导入并防止 Windows Excel 打开乱码
-            content = csv_str.encode('utf-8-sig')
+            # 禅道导入必须 UTF-8 无 BOM：带 BOM 时第一列表头会读成 "\ufeff用例标题"，
+            # 匹配不上必填字段，整批被判无效并弹「没有数据」。
             filename = f"{safe_title}_冒烟用例_禅道_UTF8.csv"
             charset = 'utf-8'
 

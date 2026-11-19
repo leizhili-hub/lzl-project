@@ -1082,7 +1082,8 @@ class ZentaoExportFormatTests(SimpleTestCase):
         self.assertEqual(row['适用阶段'], '冒烟测试阶段')
         self.assertEqual(row['优先级'], '1')
         self.assertEqual(row['前置条件'], '')
-        self.assertEqual(row['所属模块'], '/P15 登录/登录')
+        # 没法和禅道模块 (#ID) 对上，写死路径会让整批行被跳过，所以留空由导入页面选模块
+        self.assertEqual(row['所属模块'], '')
 
     def test_expected_lines_align_with_steps(self):
         """多行步骤 + 单条最终结果：结果要落在最后一步，前面留空占位。"""
@@ -1101,3 +1102,31 @@ class ZentaoExportFormatTests(SimpleTestCase):
         self.assertEqual(row['用例类型'], '功能测试')
         self.assertEqual(row['步骤'], '1. 未命名冒烟用例')
         self.assertEqual(row['预期'], '1.')
+
+    def test_csv_has_no_bom(self):
+        """禅道读到 UTF-8 BOM 会把首列表头变成 "\\ufeff用例标题"，
+        必填字段匹配不上 → 整批报「没有数据」。导出的字节必须以「"」，不能是 EF BB BF。"""
+        from apps.requirement_analysis.modao_views import _render_zentao_csv
+        headers, rows = self._rows([{'title': 'A', 'steps': 'B', 'expected': 'C'}])
+        data = _render_zentao_csv(headers, rows)
+        self.assertFalse(data.startswith(b'\xef\xbb\xbf'))
+        self.assertTrue(data.startswith('"用例标题"'.encode('utf-8')))
+        # GBK 分支同样不能带 BOM
+        gbk = _render_zentao_csv(headers, rows, 'gbk')
+        self.assertFalse(gbk.startswith(b'\xef\xbb\xbf'))
+        gbk.decode('gbk')
+
+    def test_cells_are_sanitized(self):
+        """单元格里的 BOM/CRLF 要清干净，否则禅道行错位。"""
+        import csv
+        import io
+        from apps.requirement_analysis.modao_views import _render_zentao_csv
+        headers, rows = self._rows([{
+            'title': '\ufeff带BOM标题 ', 'steps': '第一步\r\n第二步', 'expected': '结果',
+        }])
+        data = _render_zentao_csv(headers, rows).decode('utf-8')
+        cells = [c for row in csv.reader(io.StringIO(data)) for c in row]
+        self.assertFalse(any('\ufeff' in c for c in cells))
+        self.assertFalse(any('\r' in c for c in cells))
+        self.assertEqual(cells[0], '用例标题')
+        self.assertEqual(cells[8], '带BOM标题')

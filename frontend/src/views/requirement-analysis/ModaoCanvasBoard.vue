@@ -186,9 +186,17 @@
                 </el-tag>
               </h4>
               <div class="smoke-head-actions">
-                <el-button size="small" type="primary" plain :loading="exportingSmoke" @click="exportSmokeZentao">
-                  📥 导出到禅道 (CSV·UTF-8)
-                </el-button>
+                <el-dropdown trigger="click" @command="exportSmokeZentao">
+                  <el-button size="small" type="primary" plain :loading="exportingSmoke">
+                    📥 导出到禅道 (CSV) ▾
+                  </el-button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item command="utf-8">UTF-8 无 BOM（禅道导入选 UTF-8）</el-dropdown-item>
+                      <el-dropdown-item command="gbk">GBK（老版本禅道 / 直接用 Excel 打开）</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
               </div>
             </div>
             <el-alert v-if="smokeMeta.coverage && smokeMeta.coverage.missing.length" type="warning"
@@ -1123,7 +1131,9 @@ export default {
         this.savingSmoke = false
       }
     },
-    async exportSmokeZentao() {
+    async exportSmokeZentao(enc = 'utf-8') {
+      if (typeof enc !== 'string') enc = 'utf-8'
+      const encode = enc === 'gbk' ? 'gbk' : 'utf-8'
       const list = this.filteredSmoke || []
       if (!list.length) {
         this.$message.warning('当前没有可导出的冒烟用例')
@@ -1131,8 +1141,8 @@ export default {
       }
       this.exportingSmoke = true
       try {
-        // 复用后端 export-smoke-zentao：POST 用例列表 → 禅道标准 12 列 CSV。
-        // 导出当前筛选结果（与页面所见一致）；UTF-8 带 BOM，Windows Excel 打开不乱码。
+        // 复用后端 export-smoke-zentao：POST 用例列表 → 禅道导入字段的 CSV。
+        // 导出当前筛选结果（与页面所见一致）；文件不带 BOM（带 BOM 禅道会判「没有数据」）。
         const cases = list.map(r => ({
           title: r.title || '',
           steps: r.steps || '',
@@ -1145,12 +1155,13 @@ export default {
         const res = await request({
           url: `${this.base()}/${this.protoId}/export-smoke-zentao/`,
           method: 'post',
-          data: { cases, format: 'csv', encode: 'utf-8' },
+          data: { cases, format: 'csv', encode },
           responseType: 'blob',
         })
         const rawTitle = (this.proto && this.proto.title) || (`任务#${this.protoId}`)
         const safeTitle = String(rawTitle).replace(/[\\/:*?"<>|]/g, '_')
-        const fileName = `${safeTitle}_冒烟用例_禅道_UTF8.csv`
+        const suffix = encode === 'gbk' ? 'GBK' : 'UTF8'
+        const fileName = `${safeTitle}_冒烟用例_禅道_${suffix}.csv`
         const url = window.URL.createObjectURL(res.data)
         const a = document.createElement('a')
         a.href = url
@@ -1160,8 +1171,9 @@ export default {
         document.body.removeChild(a)
         window.URL.revokeObjectURL(url)
         this.$message({
-          type: 'success', duration: 6000, showClose: true,
-          message: `已导出 ${cases.length} 条 → ${fileName}（UTF-8）。禅道「导入CSV」时编码请选 UTF-8。`,
+          type: 'success', duration: 8000, showClose: true,
+          message: `已导出 ${cases.length} 条 → ${fileName}（${suffix}，无 BOM）。` +
+            `禅道「导入CSV」时编码要选 ${encode === 'gbk' ? 'GBK' : 'UTF-8'}，并在页面上选好所属模块。`,
         })
       } catch (e) {
         this.$message.error('导出失败：' + (e.response?.data?.detail || e.message))
