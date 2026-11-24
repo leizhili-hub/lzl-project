@@ -17,6 +17,11 @@
       </div>
     </div>
 
+    <!-- 任务级全量运行中：全量会遍历所有画布，此时单画布提交会被后端 409 拒绝 -->
+    <el-alert v-if="protoRunning" type="warning" :closable="false" show-icon class="proto-running-alert"
+      :title="`该任务正在全量生成中（已运行 ${fmtElapsed(protoRunning.elapsed_sec)}）`"
+      description="全量运行已经覆盖所有画布，此时单独提交某个画布会被拒绝（同一批画布重复处理只会白白消耗模型额度）。请等全量结束后再补跑；若确认线程已中断，可在提交时选择「强制重跑」。" />
+
     <el-tabs v-model="activeTab" class="board-tabs">
       <!-- ============ Tab1：画布任务看板（按画布独立分支） ============ -->
       <el-tab-pane label="画布任务看板" name="board">
@@ -89,7 +94,7 @@
               <el-card v-for="p in fg.pages" :key="p.id" class="canvas-card" shadow="hover"
                 :class="{ 'is-failed': p.stage_status === 'failed', 'is-active': p.stage_status === 'extracting', 'is-selected': p.selected }">
                 <el-image v-if="p.screenshot" class="card-thumb" :src="shotUrl(p.screenshot)"
-                  :preview-src-list="shotPreviewList(p)" :initial-index="0" fit="contain" hide-on-click-modal>
+                  :preview-src-list="shotPreviewList(p)" :initial-index="0" fit="contain" hide-on-click-modal lazy>
                   <template #error><div class="thumb-error">截图加载失败</div></template>
                 </el-image>
                 <div class="card-thumb thumb-empty" v-else>
@@ -101,6 +106,9 @@
                     <span class="page-no">P{{ p.page_no }}</span>
                     <span class="page-name">{{ p.page_name || '未命名画布' }}</span>
                   </div>
+                  <el-tag v-if="runningMap[p.id] !== undefined" type="warning" size="small" effect="dark">
+                    ⏳ 生成中 {{ fmtElapsed(runningMap[p.id]) }}
+                  </el-tag>
                   <el-tooltip v-if="p.stage_status === 'needs_rerun'"
                     :content="rerunInfo(p).reason" placement="top">
                     <el-tag type="warning" size="small">需重跑</el-tag>
@@ -114,10 +122,10 @@
                 <div class="card-meta">
                   <span>识别摘要：{{ p.recognition_note || '无' }}</span>
                 </div>
-                <div v-if="p.stage_status === 'needs_rerun'" class="card-rerun">
-                  ⚠ {{ rerunInfo(p).reason }}
-                </div>
-                <div v-if="p.error_message" class="card-error">⚠ {{ p.error_message }}</div>
+                 <div v-if="p.stage_status === 'needs_rerun'" class="card-rerun">
+                   ⚠ {{ rerunInfo(p).reason }}
+                 </div>
+                 <div v-if="p.error_message && p.stage_status === 'failed'" class="card-error">⚠ {{ p.error_message }}</div>
                 <div class="card-actions">
                   <el-button type="primary" size="small" @click="openCanvas(p)">进入当前阶段</el-button>
                   <el-button v-if="p.stage_status === 'needs_rerun'" type="warning" size="small"
@@ -131,7 +139,7 @@
       </el-tab-pane>
 
       <!-- ============ Tab2：跨画布用例集合 ============ -->
-      <el-tab-pane label="用例集合" name="cases">
+      <el-tab-pane label="用例集合" name="cases" lazy>
         <div class="cases-toolbar">
           <el-select v-model="caseFilter" placeholder="按画布筛选" clearable size="small" style="width: 260px">
             <el-option label="全部画布" value="all" />
@@ -239,11 +247,14 @@
     <!-- ============ 单画布详情抽屉 ============ -->
     <el-drawer :title="focused && ((focused.parent_name ? (focused.parent_name + ' / ') : '') + 'P' + focused.page_no + ' ' + (focused.page_name || '未命名画布')) + ' · 单画布流水线'"
       v-model="drawerVisible" size="62%" direction="rtl" @closed="focused = null">
-      <div v-if="focused" class="canvas-detail">
+      <div v-if="focused" class="canvas-detail" v-loading="_fullLoading" element-loading-text="正在加载画布详细产物...">
         <el-alert type="info" :closable="false" show-icon
           :title="`当前阶段：${stageMeta(focused.current_stage, focused.stage_status).label}`"
           :description="`单画布模式：每点击一次下方按钮只会对「P${focused.page_no} ${focused.page_name || '未命名画布'}」这一个画布生效，不影响其他画布（原型允许同名画布，以 P 页码区分）。`" />
 
+        <el-alert v-if="focused && runningMap[focused.id] !== undefined" type="warning" :closable="false" show-icon
+          :title="`该画布正在生成中（已运行 ${fmtElapsed(runningMap[focused.id])}）`"
+          description="重复提交不会加快进度，只会让同一画布并行跑多份、重复消耗模型额度并互相覆盖产物。请等待完成；若确认线程已中断（如容器重启），可在提交时选择「强制重跑」。" />
         <el-alert v-if="focused.stage_status === 'needs_rerun'" type="warning" :closable="false" show-icon
           class="rerun-alert"
           :title="`需重跑：${rerunInfo(focused).reason}`"
@@ -355,6 +366,8 @@ export default {
       caseFilter: 'all',
       caseGroups: '',
       pollTimer: null,
+      // 轮询世代号：stopPoll 递增后，任何在途 tick 都不会再排下一次
+      pollGen: 0,
       folderFilter: '',
       // 待写回服务端的勾选变更 {pageId: bool}；合并成一次请求。
       // 同时用于 loadDetail 时"不被轮询覆盖"，见 loadDetail 里的注释。
@@ -376,9 +389,23 @@ export default {
       // 指向 proto.smoke_json.smoke_testcases 的原始下标，避免按画布筛选后定位错行
       smokeEditIndex: -1,
       smokeEditForm: { title: '', steps: '', expected: '' },
+      _polling: false,
+      pollFailCount: 0,
+      // 正在运行的画布（后端进程内锁快照 [{page_id, action, elapsed_sec}]）。
+      // 用途：① 画布卡片显示「生成中 已 X 分」；② runCanvasStage 提交前拦截重复提交。
+      // 背景：proto 100（2026-11-13）同一画布被 4~7 条线程并行跑，2/3 的模型调用是重复的。
+      runningPages: [],
+      // 任务级（全量/选中联合）运行中：此时单画布提交会被后端 409 拒绝（全量已覆盖该画布）
+      protoRunning: null,
     }
   },
   computed: {
+    // {pageId: 已运行秒数}
+    runningMap() {
+      const map = {}
+      for (const r of this.runningPages || []) map[r.page_id] = r.elapsed_sec || 0
+      return map
+    },
     filteredCases() {
       return this.allCases.filter(c => this.caseFilter === 'all' || c.sourceCanvasId === this.caseFilter)
     },
@@ -596,6 +623,13 @@ export default {
       if (!s.selectedCount) return '当前未勾选任何画布，请先到「画布任务看板」勾选要生成的画布'
       return `将仅对勾选的 ${s.selectedCount} 个画布生成（其中 ${s.structuredCount} 个已完成结构化），未勾选的画布不纳入`
     },
+    isRunning() {
+      const protoBusy = Boolean(
+        this.proto && ['extracting', 'structuring', 'clarifying', 'designing'].includes(this.proto.status)
+      )
+      const pageBusy = Array.isArray(this.pages) && this.pages.some(p => p && p.stage_status === 'extracting')
+      return protoBusy || pageBusy
+    },
   },
   watch: {
     // 切到「用例集合」tab 时才需要逐页用例产物（allCases/allSmoke 会遍历
@@ -643,13 +677,34 @@ export default {
       return '/' + path
     },
     shotPreviewList(p) {
+      if (!p) return []
+      if (p._previewList) return p._previewList
       // 优先使用分段截图（超长画布被拆成多段）；否则仅主图
-      const segs = this.parseArr(p && p.screenshot_segments)
-      if (segs.length) return segs.map(s => this.shotUrl(s))
-      return p && p.screenshot ? [this.shotUrl(p.screenshot)] : []
+      const segs = this.parseArr(p.screenshot_segments)
+      const list = segs.length ? segs.map(s => this.shotUrl(s)) : (p.screenshot ? [this.shotUrl(p.screenshot)] : [])
+      p._previewList = list
+      return list
     },
     canvasLabel(p) {
       return (p.parent_name ? (p.parent_name + ' / ') : '') + (p.page_name || ('P' + p.page_no))
+    },
+    /** 运行时长展示：<60s 显示秒，否则显示分（避免「生成中 420 秒」这种读起来费劲的文案） */
+    fmtElapsed(sec) {
+      const s = Math.max(0, Number(sec) || 0)
+      if (s < 60) return `${Math.round(s)} 秒`
+      return `${Math.floor(s / 60)} 分 ${String(Math.round(s % 60)).padStart(2, '0')} 秒`
+    },
+    /** 提交前拉取后端实时运行状态（不依赖 3 秒轮询），顺带刷新本地的运行中标记 */
+    async fetchRunningState() {
+      try {
+        const res = await request({ url: `${this.base()}/${this.protoId}/running/`, method: 'get' })
+        const d = res.data || {}
+        this.runningPages = d.running_pages || []
+        this.protoRunning = d.proto_running || null
+        return d
+      } catch (e) {
+        return null   // 探测失败不阻塞提交，交给后端 409 兜底
+      }
     },
     stageMeta(stage, status) {
       if (status === 'failed') return { label: '失败', type: 'danger' }
@@ -737,6 +792,7 @@ export default {
     },
     parseArr(s) {
       if (!s) return []
+      if (Array.isArray(s)) return s
       try {
         const v = JSON.parse(s)
         if (Array.isArray(v)) return v
@@ -757,37 +813,67 @@ export default {
       }
     },
     async loadDetail() {
+      if (this._polling) return
+      this._polling = true
       this.loading = true
       try {
-        // 首屏只拉轻量数据（?light=1）：完整详情实测 2113KB/5s，
-        // 其中 1091KB 是逐页用例产物，而画布卡片一个都不渲染。
-        // 轻量模式约 112KB（-95%）；切「用例集合」tab 或开「进入当前阶段」抽屉时
-        // 再由 ensureFullDetail() 补拉全量。
-        //
-        // ⚠️ 一旦拉过全量（_fullLoaded），之后的轮询也必须用全量：
-        // 否则 3 秒后 openCanvas/用例集合 刚拿到的 page_testcases_json 等
-        // 会被轻量响应覆盖掉，抽屉内容"闪一下又空了"。
-        const params = this._fullLoaded ? {} : { light: 1 }
-        const res = await request({ url: `${this.base()}/${this.protoId}/`, method: 'get', params })
-        this.proto = res.data
-        if (this._fullLoaded) {
-          // 保持抽屉聚焦对象同步到新的页面对象（loadDetail 会替换 pages 数组）
-          const fid = this.focused && this.focused.id
-          if (fid) {
-            const found = (this.pages || []).find(x => x.id === fid)
-            if (found) this.focused = found
-          }
+        // 性能与防超时修复（2026-11-06）：
+        // 轮询一律使用轻量模式（?light=1），仅跟踪画布状态和任务进度（约 112KB / 0.5s）。
+        // 绝不反复轮询全量详情（6.8MB），彻底避免网络与 Socket 队列拥塞导致 300000ms 超时。
+        // 全量业务产物（用例/测试点/摘要）由 ensureFullDetail() 按需拉取并缓存在内存中。
+        const res = await request({ url: `${this.base()}/${this.protoId}/`, method: 'get', params: { light: 1 } })
+
+        // 合并 proto 基础状态字段，保留已有的全量重度字段
+        this.proto = {
+          ...this.proto,
+          ...res.data,
+          testcases_json: res.data.testcases_json !== undefined ? res.data.testcases_json : this.proto?.testcases_json,
+          final_testpoints_json: res.data.final_testpoints_json !== undefined ? res.data.final_testpoints_json : this.proto?.final_testpoints_json,
+          extracted_json: res.data.extracted_json !== undefined ? res.data.extracted_json : this.proto?.extracted_json,
+          smoke_json: res.data.smoke_json !== undefined ? res.data.smoke_json : this.proto?.smoke_json,
         }
+
+        // 运行中画布：后端在 detail 里带出进程内锁快照（light/full 都有），
+        // 以服务端为准覆盖本地乐观标记，锁释放后自动消失。
+        this.runningPages = res.data.running_pages || []
+        this.protoRunning = res.data.proto_running || null
         const incoming = (res.data.pages || []).slice().sort((a, b) => (a.page_no || 0) - (b.page_no || 0))
         // 勾选状态以服务端为准（它已持久化），但用户刚点、还没写回完成的改动
         // 不能被轮询结果覆盖 —— 否则会出现"勾了又被弹回去"的抖动。
         const pending = this.pendingSelection
+        const oldMap = new Map((this.pages || []).map(x => [x.id, x]))
         this.pages = incoming.map(p => {
-          if (pending && Object.prototype.hasOwnProperty.call(pending, p.id)) {
-            return { ...p, selected: pending[p.id] }
+          const old = oldMap.get(p.id)
+          const targetSelected = (pending && Object.prototype.hasOwnProperty.call(pending, p.id)) ? pending[p.id] : p.selected
+          if (old &&
+              old.stage_status === p.stage_status &&
+              old.current_stage === p.current_stage &&
+              old.page_name === p.page_name &&
+              old.selected === targetSelected &&
+              old.error_message === p.error_message &&
+              old.recognition_note === p.recognition_note &&
+              old.screenshot === p.screenshot) {
+            return old
           }
-          return p
+          return {
+            ...old,
+            ...p,
+            // 保持可能已加载的重度业务产物不被 light 模式覆盖
+            page_summary: p.page_summary !== undefined ? p.page_summary : (old ? old.page_summary : undefined),
+            page_clarification: p.page_clarification !== undefined ? p.page_clarification : (old ? old.page_clarification : undefined),
+            page_testpoints_json: p.page_testpoints_json !== undefined ? p.page_testpoints_json : (old ? old.page_testpoints_json : undefined),
+            page_testcases_json: p.page_testcases_json !== undefined ? p.page_testcases_json : (old ? old.page_testcases_json : undefined),
+            page_smoke_json: p.page_smoke_json !== undefined ? p.page_smoke_json : (old ? old.page_smoke_json : undefined),
+            selected: targetSelected,
+          }
         })
+        if (this.focused && this.focused.id) {
+          // 保持抽屉聚焦对象同步到更新后的新页面对象（保留已有的重字段）
+          const fid = this.focused.id
+          const found = (this.pages || []).find(x => x.id === fid)
+          if (found) this.focused = found
+        }
+        this.pollFailCount = 0
         if (this.isRunning) this.startPoll()
         // 刷新页面/关掉再回来时恢复"生成中"跟踪：smokeWaiting 是内存状态会丢。
         // 用工作日志判断后台线程是否还在跑（最后一次「开始」晚于最后一次「完成」）。
@@ -820,9 +906,16 @@ export default {
           this.stopPoll()
         }
       } catch (e) {
-        this.$message.error('加载失败：' + (e.response?.data?.detail || e.message))
+        this.pollFailCount = (this.pollFailCount || 0) + 1
+        if (this.pollFailCount >= 5) {
+          this.stopPoll()
+          this.$message.error('加载失败次数过多已停止轮询：' + (e.response?.data?.detail || e.message))
+        } else {
+          console.warn('[canvas-board] 轮询刷新失败:', e?.message)
+        }
       } finally {
         this.loading = false
+        this._polling = false
       }
     },
     /**
@@ -839,13 +932,18 @@ export default {
       this._fullLoading = true
       try {
         const res = await request({ url: `${this.base()}/${this.protoId}/`, method: 'get' })
+        this.runningPages = res.data.running_pages || []
+        this.protoRunning = res.data.proto_running || null
         const incoming = (res.data.pages || []).slice().sort((a, b) => (a.page_no || 0) - (b.page_no || 0))
         const pending = this.pendingSelection
+        const oldMap = new Map((this.pages || []).map(x => [x.id, x]))
         this.pages = incoming.map(p => {
-          if (pending && Object.prototype.hasOwnProperty.call(pending, p.id)) {
-            return { ...p, selected: pending[p.id] }
+          const old = oldMap.get(p.id) || {}
+          return {
+            ...old,
+            ...p,
+            selected: (pending && Object.prototype.hasOwnProperty.call(pending, p.id)) ? pending[p.id] : p.selected,
           }
-          return p
         })
         // 顶层字段（testcases_json/merged_testcases_json 等）也一并补上，
         // 但保留轻量阶段已有的 proto 结构，避免覆盖掉首屏正在用的字段
@@ -1243,13 +1341,53 @@ export default {
         if (!Array.isArray(page.id)) this.$message.info('已取消：请先运行「🔧 结构化」')
         return
       }
+      const pageIds = Array.isArray(page.id) ? page.id : [page.id]
+      // 提交前先问后端实时状态：本地 runningMap/protoRunning 来自 3 秒轮询，
+      // 滞后窗口内连点仍会重复起线程（proto 100 的主要浪费来源）。
+      // 探测失败（网络抖动）不阻塞，交给后端 409 兜底。
+      await this.fetchRunningState()
+      // 后端已按画布加锁（PAGE_RUNS）：同一画布在跑时再提交会被 409 拒绝。
+      // 这里先本地拦一次，给出「已运行 X 分」的可读提示，并允许确认原线程已死后强制重跑。
+      const busyIds = pageIds.filter(id => this.runningMap[id] !== undefined)
+      let forceRun = false
+      if (busyIds.length || this.protoRunning) {
+        let tip
+        if (this.protoRunning) {
+          // 任务级全量运行会遍历所有画布，此时再跑单画布 = 同一批画布重复处理
+          tip = `该任务正在全量生成中（已运行 ${this.fmtElapsed(this.protoRunning.elapsed_sec)}），`
+            + '全量运行已经覆盖这些画布，单独再跑只会重复消耗模型额度。'
+        } else {
+          const names = busyIds.map(id => {
+            const p = this.pages.find(x => x.id === id)
+            return p ? this.canvasLabel(p) : ('#' + id)
+          })
+          const maxSec = Math.max(...busyIds.map(id => this.runningMap[id] || 0))
+          tip = `${names.join('、')} 正在生成中（已运行 ${this.fmtElapsed(maxSec)}）。`
+            + '同一画布并行跑多份不会更快，只会重复消耗模型额度、产物互相覆盖。'
+        }
+        try {
+          await this.$confirm(
+            tip + '若确认原线程已中断（如容器重启），可选择强制重跑。',
+            '画布正在运行',
+            { type: 'warning', confirmButtonText: '强制重跑', cancelButtonText: '知道了' }
+          )
+          forceRun = true
+        } catch (e) {
+          return false
+        }
+      }
       this.busy = true
       try {
-        const pageIds = Array.isArray(page.id) ? page.id : [page.id]
         await request({
           url: `${this.base()}/${this.protoId}/${action}/`,
           method: 'post',
-          data: { page_ids: pageIds },
+          data: { page_ids: pageIds, force_run: forceRun },
+        })
+        // 本地乐观标记：轮询要 3 秒后才回填服务端状态，不等的话这 3 秒内用户还能再点一次
+        pageIds.forEach(id => {
+          if (this.runningMap[id] === undefined) {
+            this.runningPages.push({ page_id: id, action, elapsed_sec: 0 })
+          }
         })
         if (!Array.isArray(page.id)) {
           const actionLabel = {
@@ -1264,21 +1402,45 @@ export default {
         // 同屏出现"提交失败 404"和"提交成功"两条互相矛盾的消息，误导极强。
         return true
       } catch (e) {
-        this.$message.error('提交失败：' + (e.response?.data?.detail || e.message))
+        const st = e.response?.status
+        const detail = e.response?.data?.detail || e.message
+        // 409 = 后端画布锁判定该画布正在运行，文案已含画布名与已运行时长
+        this.$message.error((st === 409 ? '未启动：' : '提交失败：') + detail)
         return false
       } finally {
         this.busy = false
       }
     },
-    get isRunning() {
-      return this.proto && ['extracting', 'structuring', 'clarifying', 'designing'].includes(this.proto.status)
-    },
     startPoll() {
       this.stopPoll()
-      this.pollTimer = setInterval(() => this.loadDetail(), 3000)
+      // ⚠️ 2026-11-05（生产事故：MySQL 连接被打满 → 全站 500）：
+      // 轮询只在 isRunning 时启用，但 loadDetail() 在 _fullLoaded=true 后会拉**全量**
+      // 详情（含逐页用例产物 + 后端 _adopted_entry_keys 全量判重）。
+      // 一旦单次请求耗时接近或超过 3 秒，请求就会不断堆积、连接只增不减
+      // （实测 152/151，Sleep 150 条但 time>60 仅 1 条 = 高频短命连接）。
+      // 改为「上一次请求完成后再排下一次」，避免并发叠加。
+      // ⚠️ 必须用世代号（pollGen）：stopPoll 无法取消已 await 中的请求，
+      // 组件卸载后 tick 恢复执行时若仍无条件 setTimeout，会重新把轮询挂起来
+      // （定时器泄漏 + 卸载后继续打接口）。世代号让旧 tick 直接作废。
+      const gen = ++this.pollGen
+      const tick = async () => {
+        if (gen !== this.pollGen || !this.isRunning) return
+        try {
+          await this.loadDetail()
+        } catch (e) {
+          // loadDetail 内部已提示，这里只保证轮询不中断
+        }
+        if (gen !== this.pollGen || !this.isRunning) return
+        this.pollTimer = setTimeout(tick, 3000)
+      }
+      this.pollTimer = setTimeout(tick, 3000)
     },
     stopPoll() {
+      // 递增世代号，使任何在途 tick 的后续 setTimeout 失效
+      this.pollGen = (this.pollGen || 0) + 1
       if (this.pollTimer) {
+        // startPoll 用的是 setTimeout 链式（避免请求叠加），必须用 clearTimeout
+        clearTimeout(this.pollTimer)
         clearInterval(this.pollTimer)
         this.pollTimer = null
       }

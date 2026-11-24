@@ -13,7 +13,10 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD}
     volumes:
       - dev-mysql-data:/var/lib/mysql
-    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    # --max-allowed-packet=1G：整库从生产导入 dev 时，dump 里可能存在上百 MB 的单条
+    # INSERT（如 ui_test_case_executions 把整表行打包成一条语句）。默认 64MB 会直接
+    # 报 ERROR 1153 中断导入，且中断点之后（字母序靠后的 users_user 等表）不会被覆盖。
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --max-allowed-packet=1G
     networks:
       - dev-net
     ports:
@@ -28,7 +31,9 @@ services:
       interval: 5s
       timeout: 10s
       retries: 20
-    mem_limit: 1g
+    # 2g：导入大 dump 时 mysqld 处理大 packet / 大事务的内存峰值会超过 1g 被 OOM kill，
+    # 表现为导入中途静默中断（日志里只剩一条被截断的 "ERROR"）。整库导入按 2g 起步。
+    mem_limit: 2g
     cpus: 1.0
 
   redis:
@@ -56,10 +61,7 @@ services:
     env_file:
       - .env.dev
     environment:
-      # dev 固定连本地 mysql 容器（不依赖 .env.dev，避免被共享开发库配置覆盖）
-      # 优先级高于 env_file：environment 会覆盖 .env.dev 中的同名键。
-      DB_HOST: mysql
-      DB_PORT: 3306
+      # DB_HOST / DB_PORT 由 .env.dev 提供（团队共用共享开发库 192.168.8.75:13306）
       REDIS_URL: redis://redis:6379/0
       # midscene v1.8.7 要求显式指定模型 family（其 Node 服务从环境变量读取，
       # 不会继承 Python 请求线程里设置的 os.environ）。dashscope 多模态模型 qwen3.7-plus 配 qwen3-vl 协议。

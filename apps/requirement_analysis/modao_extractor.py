@@ -22,10 +22,21 @@ import hashlib
 import logging
 import asyncio
 import time
+from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple
 from urllib.parse import urljoin, quote
 
 logger = logging.getLogger(__name__)
+
+# 产物元数据版本：改动提示词/解析逻辑时同步更新，用于线上结果差异归因
+# （「模型换了」还是「代码改了」）。与 modao_workflow.MODAO_DESIGN_PROMPT_VERSION 配合使用。
+MODAO_EXTRACT_PROMPT_VERSION = '2026-11-16'
+
+# 抽取类调用的统一温度：必须为 0。
+# ⚠️ 2026-11-16 实测：融合调用此前未传 temperature，回退到配置里的 0.7，
+# 同一份 PRD 读两次分别产出 59 / 29 条需求，下游测试点 18 / 9 条——
+# 抽取任务需要的是「同输入同输出」，多样性应由显式多采样实现，不能靠高温随机。
+EXTRACT_TEMPERATURE = 0
 
 # 并发视觉 OCR 的最大并行路数（受信号量限制）。
 OCR_CONCURRENCY = 8
@@ -139,6 +150,43 @@ _SCRIPT_RE = re.compile(r'<script[^>]*>(.*?)</script>', re.S)
 # 否则逐字符扫描会退化成分钟级。剔除后纯文本通常仅数十 KB。
 _PRD_MODULE_CLS = 'requirement-module'
 _PRD_ITEM_CLS = 'prototype-item'
+# 新版 PRD 报告页（2026-11 实测「心动手表 1.3.10｜Lovin PRD」）：
+#   <section class="doc-page" data-doc-page="binding-2">   ← 需求正文载体（一个页面一块）
+#     <h2 class="page-heading">页面名</h2>
+#     <p class="page-intro">页面概述</p>
+#     <section class="state-requirement" data-state="A06">  ← 该页面的一个状态需求
+#   <section class="prototype-page" data-page="binding-2">  ← 原型截图（与 doc-page 一一对应）
+#     <article class="prototype-state" data-state="A06"><div class="prototype-card">截图</div>
+# 旧版用 requirement-module / prototype-item，新版用 doc-page / prototype-card。
+_PRD_DOC_PAGE_CLS = 'doc-page'
+_PRD_CARD_CLS = 'prototype-card'
+# 严格匹配真实 doc-page 容器标签：class 与 data-doc-page 必须同标签出现，
+# 避免正文/代码示例里提到该 class 名就被误当切分点。
+_PRD_DOC_PAGE_RE = re.compile(
+    r'<[a-zA-Z][^>]{0,300}?class="[^"]*\bdoc-page\b[^"]*"[^>]{0,300}?'
+    r'data-doc-page="[^"]+"[^>]{0,200}>'
+    r'|<[a-zA-Z][^>]{0,300}?data-doc-page="[^"]+"[^>]{0,300}?'
+    r'class="[^"]*\bdoc-page\b[^"]*"[^>]{0,200}>'
+)
+# ---------- 第 7 种 PRD 版式（2026-11-16 实测「Lovin1.3.16-PRD.html」）----------
+# 上面三种判据（requirement-module / doc-page / const P=[）在该版式里**全部为 0**，
+# 导致三条识别路径失效、报「未能识别该地址的内容格式」。真实结构：
+#   <section class="version-sheet" data-page-content="version">          ← 文档头/版本概览
+#   <section class="requirement-page" data-page-content="task-center">   ← 一个页面的需求
+#     <div class="requirement-head"><h1>任务中心</h1>…
+#     <article class="page-card req-card mapped">…<div class="rule-section-title">…
+#   <section class="prototype-page">…                                    ← 内嵌截图（base64）
+# 同样要求 class 与 data-page-content 同标签出现，避免正文里引用类名被误判成切分点。
+_PRD_REQ_PAGE_RE = re.compile(
+    r'<section[^>]{0,400}?class="[^"]*\brequirement-page\b[^"]*"[^>]{0,400}?'
+    r'data-page-content="[^"]+"[^>]{0,200}>'
+    r'|<section[^>]{0,400}?data-page-content="[^"]+"[^>]{0,400}?'
+    r'class="[^"]*\brequirement-page\b[^"]*"[^>]{0,200}>'
+)
+_PRD_VERSION_SHEET_RE = re.compile(
+    r'<section[^>]{0,400}?class="[^"]*\bversion-sheet\b[^"]*"[^>]{0,400}?'
+    r'data-page-content="[^"]+"[^>]{0,200}>'
+)
 # 内联 base64 图片（data URI）：用于解析前剥离，避免超大字符串拖慢正则
 _DATA_URI_RE = re.compile(r'data:image/[^"\')]{200,}')
 # 页面标题：优先 <h4 class="prototype-title">NN标题</h4>，兜底 img 的 alt/data-title
@@ -148,6 +196,22 @@ _PRD_TITLE_RE = re.compile(
     re.S | re.I,
 )
 _PRD_BLOCK_SPLIT_MIN = 1  # 至少要有 1 个需求模块才认为是 PRD 报告页
+
+# ---------- 编辑器版 PRD 报告页（第 5 种来源，如「Lovin1.3.14-PRD.html」）----------
+# 与第 4 种（doc-page / requirement-module）的区别：上面所有类名在这里**一个都不存在**，
+# 也没有单文件 H5 的内联 `const pages`。结构是：
+#   <aside class="sidebar">   <div class="menu">   <div data-page="chat" ...>  ← 页面菜单（9 项）
+#   <aside class="preview">   <div class="tabs">   <div class="tab" data-state="min"> ← 状态标签
+#   <div id="doc">                                 ← 正文容器，但**只有当前激活页**的静态 HTML
+#   <script> const P=[...] </script>               ← 全部页面正文都在这里（合法 JSON）
+# P 元素结构（2026-11 实测 1.3.14：9 页 / 11.6KB）：
+#   {id, name, intro,
+#    states: [[state_id, state_name, img_name], ...],
+#    common: [str, ...],                                  ← 全页公共规则
+#    req:    [[state_id, req_title, [str, ...]], ...]}    ← 每个状态的需求条目
+# 该 HTML 122MB 里 99% 是内联 base64 截图（ASSETS 名字表 + 图片），剥离 data URI 后仅 70KB，
+# 因此纯 HTTP 秒级可解析：不需要 Playwright，也没有可做的视觉识别。
+_PRD_P_ARRAY_RE = re.compile(r'(?:const|let|var)\s+P\s*=\s*(\[)')
 
 
 def _extract_js_balanced(text: str, start: int, open_ch: str = '[', close_ch: str = ']') -> Optional[str]:
@@ -346,7 +410,8 @@ class ModaoExtractor:
 
             page = await context.new_page()
             try:
-                await page.goto(url, wait_until='networkidle', timeout=60000)
+                await page.goto(url, wait_until='domcontentloaded', timeout=60000)
+                await page.wait_for_timeout(1000)
             except Exception as e:
                 warnings.append(f'页面加载超时/异常（继续尝试提取）: {e}')
                 try:
@@ -733,6 +798,8 @@ class ModaoExtractor:
         if dual_fusion and fusion_config:
             try:
                 fused_requirements = await self.dual_fusion_requirements(pages, fusion_config, prototype_id)
+            except ModaoTerminateError:
+                raise
             except Exception as e:
                 logger.warning(f'双路融合失败（已跳过，保留分路径数据）: {e}')
                 warnings.append(f'双路融合失败（已跳过）: {e}')
@@ -1346,33 +1413,31 @@ class ModaoExtractor:
             return None
         norm = base_url.rstrip('/').lower() + '/'
         try:
-            qs = (ModaoPrototype.objects
-                  .exclude(extracted_json='')
-                  .order_by('-id')
-                  .values_list('extracted_json', flat=True)[:80])
+            qs = list(ModaoPrototype.objects
+                      .exclude(extracted_json='')
+                      .order_by('-id')
+                      .values_list('extracted_json', flat=True)[:80])
+            for ej in qs:
+                try:
+                    data = json.loads(ej or '{}')
+                except Exception:
+                    continue
+                # 候选来源：urls 列表 / pages 里记录过的文件级 URL / warnings 里的定位结果
+                cands = list(data.get('urls') or [])
+                for w in (data.get('warnings') or []):
+                    m = re.search(r'已从目录地址定位到单文件：(\S+)', str(w))
+                    if m:
+                        cands.append(m.group(1))
+                for c in cands:
+                    c = str(c or '').strip()
+                    if not c.lower().startswith(norm):
+                        continue
+                    if '.' not in c.rsplit('/', 1)[-1]:
+                        continue
+                    return c
         except Exception:
             return None
-        for ej in qs:
-            try:
-                data = json.loads(ej or '{}')
-            except Exception:
-                continue
-            # 候选来源：urls 列表 / pages 里记录过的文件级 URL / warnings 里的定位结果
-            cands = list(data.get('urls') or [])
-            for w in (data.get('warnings') or []):
-                m = re.search(r'已从目录地址定位到单文件：(\S+)', str(w))
-                if m:
-                    cands.append(m.group(1))
-            for c in cands:
-                c = str(c or '').strip()
-                if not c.lower().startswith(norm):
-                    continue
-                if '.' not in c.rsplit('/', 1)[-1]:
-                    continue  # 仍是目录，不要
-                logger.info(f'[目录解析] 从历史记录兜底命中直链：{c}')
-                return c
         return None
-
     # ---------- PRD 报告页（第 4 种来源，纯 HTTP）----------
     @staticmethod
     def _is_prd_report_html(html_text: str) -> bool:
@@ -1387,9 +1452,30 @@ class ModaoExtractor:
         # 有内联页面树 → 属于单文件 H5 原型，不是 PRD 报告页
         if _SINGLEFILE_H5_PAGES_RE.search(html_text):
             return False
+        # 编辑器版 PRD 报告页（第 5 种）：内联 `const P=[...]` + 页面菜单 data-page。
+        # 单靠 `const P=` 变量名太短、易与普通页面脚本混淆，故要求两者同时成立。
+        if ModaoExtractor._is_prd_parray_html(html_text):
+            return True
         n_mod = html_text.count(_PRD_MODULE_CLS)
         n_item = html_text.count(_PRD_ITEM_CLS)
-        return n_mod >= _PRD_BLOCK_SPLIT_MIN or n_item >= 2
+        if n_mod >= _PRD_BLOCK_SPLIT_MIN or n_item >= 2:
+            return True
+        # ⚠️ 2026-11-05：新版 PRD 报告页（如「心动手表 1.3.10｜Lovin PRD」）用的是
+        # `<section class="doc-page" data-doc-page="...">` 承载需求正文、
+        # `.prototype-page` / `.prototype-card` 承载截图，类名与旧版完全不同，
+        # 上面两个判据均为 0，导致三条识别路径全失效、报「未能识别该地址的内容格式」。
+        # 实测该类页面：doc-page=7、prototype-card=22、prototype-title=23。
+        # 要求**真实结构**：class="doc-page" 必须与 data-doc-page= 同标签出现，
+        # 避免正文/代码示例里提到该 class 名就被误判（实测会造成垃圾模块）。
+        n_doc = len(_PRD_DOC_PAGE_RE.findall(html_text))
+        if n_doc >= 2:
+            return True
+        # ⚠️ 2026-11-16：第 7 种版式（Lovin 1.3.16）：`<section class="requirement-page"
+        # data-page-content="xxx">` 承载需求正文，截图在 `.prototype-page` 里。
+        if len(_PRD_REQ_PAGE_RE.findall(html_text)) >= 2:
+            return True
+        n_card = html_text.count(_PRD_CARD_CLS)
+        return n_card >= 2
 
     @staticmethod
     def _html_to_text(fragment: str) -> str:
@@ -1419,6 +1505,125 @@ class ModaoExtractor:
         调用前请先剥离 data URI，否则超长字符串会显著拖慢处理。
         """
         modules: List[Dict[str, str]] = []
+        # ⚠️ 2026-11-05：新版 PRD 报告页优先按 `<section class="doc-page" data-doc-page="...">`
+        # 切分。该类页面的需求正文与状态都挂在 doc-page 内：
+        #   h2.page-heading   = 页面名（业务模块名）
+        #   p.page-intro      = 页面概述
+        #   section.state-requirement[data-state] = 每个页面状态的需求（badge 为状态名）
+        # 旧版判据（requirement-module）在该格式下计数为 0，会产出空 modules。
+        doc_starts = []
+        # ⚠️ 必须验证是**真实结构**而不是正文里提到的字样：要求同一标签内同时出现
+        # `class="doc-page"` 与 `data-doc-page=`，否则旧格式文档里引用
+        # 「新版结构使用 class="doc-page"」这类说明文字会被误当模块切分点（实测会产出
+        # `name=class="doc-page"` 这种垃圾模块，把正文拆碎）。
+        for m in _PRD_DOC_PAGE_RE.finditer(html_text):
+            doc_starts.append(m.start())
+        # 旧格式优先级更高：只要存在 requirement-module，就不走新分支，
+        # 确保历史 PRD 文档解析结果与改动前完全一致。
+        if doc_starts and html_text.count(_PRD_MODULE_CLS) >= _PRD_BLOCK_SPLIT_MIN:
+            doc_starts = []
+        if doc_starts:
+            doc_starts.append(len(html_text))
+            for i in range(len(doc_starts) - 1):
+                seg = html_text[doc_starts[i]:doc_starts[i + 1]]
+                text = cls._html_to_text(seg)
+                if not text:
+                    continue
+                hid = ''
+                m_dp = re.search(r'data-doc-page="([^"]+)"', seg[:400])
+                if m_dp:
+                    hid = m_dp.group(1)
+                name = ''
+                m_h = re.search(r'class="page-heading"[^>]*>(.*?)</h[1-6]>', seg, re.S)
+                if m_h:
+                    name = cls._html_to_text(m_h.group(1))
+                summary = ''
+                m_i = re.search(r'class="page-intro[^"]*"[^>]*>(.*?)</p>', seg, re.S)
+                if m_i:
+                    summary = cls._html_to_text(m_i.group(1))
+                # 状态清单：badge 文本 + 该状态的需求正文
+                states = []
+                # 与模块切片同理：切分点回退到所在标签的 '<'，
+                # 否则每段开头会混入 `class="state-requirement" data-state=...>` 属性残片。
+                s_positions = []
+                for mm in re.finditer(r'class="[^"]*\bstate-requirement\b[^"]*"', seg):
+                    lt = seg.rfind('<', max(0, mm.start() - 400), mm.start())
+                    s_positions.append(lt if lt >= 0 else mm.start())
+                for si, sp in enumerate(s_positions):
+                    s_end = s_positions[si + 1] if si + 1 < len(s_positions) else len(seg)
+                    sseg = seg[sp:s_end]
+                    st_name = ''
+                    m_b = re.search(r'class="state-badge"[^>]*>(.*?)</span>', sseg, re.S)
+                    if m_b:
+                        st_name = cls._html_to_text(m_b.group(1))
+                    m_st = re.search(r'data-state="([^"]+)"', sseg[:200])
+                    states.append({
+                        'state': st_name or (m_st.group(1) if m_st else f'状态{si + 1}'),
+                        'state_id': m_st.group(1) if m_st else '',
+                        'text': cls._html_to_text(sseg),
+                    })
+                if not name:
+                    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                    name = lines[0] if lines else f'需求模块{i + 1}'
+                # 把状态需求并入模块正文，确保测试点能覆盖每个状态
+                if states:
+                    st_block = '\n'.join(
+                        '[状态:%s]\n%s' % (st.get('state') or '', st.get('text') or '')
+                        for st in states)
+                    text = (text + '\n' + st_block).strip()
+                modules.append({
+                    'id': hid or f'module-{i + 1}',
+                    'name': name,
+                    'owner': '',
+                    'summary': summary,
+                    'text': text,
+                    'states': states,
+                })
+            if modules:
+                # 截图卡片页名清单（新版用 prototype-card + prototype-title）
+                proto_titles2: List[str] = []
+                for m in re.finditer(r'class="%s"' % _PRD_CARD_CLS, html_text):
+                    seg = html_text[max(0, m.start() - 200): m.start() + 1200]
+                    m_t = re.search(r'class="prototype-title"[^>]*>(.*?)</h[1-6]>', seg, re.S)
+                    if m_t:
+                        t = cls._html_to_text(m_t.group(1))
+                        if t:
+                            proto_titles2.append(re.sub(r'^[0-9０-９]+\s*', '', t))
+                return modules, proto_titles2
+
+        # ⚠️ 2026-11-16：第 7 种版式（Lovin1.3.16-PRD.html），切成「一个 requirement-page
+        # 一个模块」；其上方若有 version-sheet（版本概览）则单独成模块，保留版本范围/
+        # 本次新增/明确不做等上下文（这些是后续测试点的重要依据）。
+        req_starts = [m.start() for m in _PRD_REQ_PAGE_RE.finditer(html_text)]
+        if req_starts:
+            m_ver = _PRD_VERSION_SHEET_RE.search(html_text[:req_starts[0] + 1])
+            if m_ver:
+                ver_text = cls._html_to_text(html_text[m_ver.start():req_starts[0]])
+                if ver_text:
+                    modules.append({
+                        'id': 'version', 'name': '版本概览', 'owner': '',
+                        'summary': '', 'text': ver_text,
+                    })
+            bounds = req_starts + [len(html_text)]
+            for i in range(len(bounds) - 1):
+                seg = html_text[bounds[i]:bounds[i + 1]]
+                text = cls._html_to_text(seg)
+                if not text:
+                    continue
+                m_pc = re.search(r'data-page-content="([^"]+)"', seg[:400])
+                pid = m_pc.group(1) if m_pc else ''
+                name = ''
+                m_h = re.search(r'<h[12][^>]*>(.*?)</h[12]>', seg, re.S)
+                if m_h:
+                    name = cls._html_to_text(m_h.group(1))
+                if not name:
+                    name = pid or f'需求模块{i + 1}'
+                modules.append({
+                    'id': pid, 'name': name, 'owner': '', 'summary': '', 'text': text,
+                })
+            if modules:
+                return modules, []
+
         # 需求模块：按 class 位置切片（同构、不嵌套），避免逐字符括号配对。
         # 切片起点回退到所在标签的 '<'，否则首段会混入 `class="..." id="...">` 属性文本。
         starts = []
@@ -1485,6 +1690,197 @@ class ModaoExtractor:
                 proto_titles.append(m_a.group(1).strip())
         return modules, proto_titles
 
+    @staticmethod
+    def _is_prd_parray_html(html_text: str) -> bool:
+        """判断是否为「编辑器版 PRD 报告页」：页面菜单 data-page + 内联 `const P=[...]`。
+
+        两个特征缺一不可：真实页面菜单（`div[data-page]`，实测 9 个）负责把这类文档
+        和普通网页区分开；`const P=[` 才是正文载体。只用后者会误吞任何定义过
+        单字母变量的页面脚本。
+        """
+        if not html_text:
+            return False
+        if html_text.count('data-page') < 2:
+            return False
+        return bool(_PRD_P_ARRAY_RE.search(html_text))
+
+    @staticmethod
+    def _is_prd_parray_menu(html_text: str) -> bool:
+        """编辑器版 PRD 的**廉价**特征：页面菜单（`id="menu"` + ≥2 个 `data-page`）。
+
+        仅用于流式探测（`_is_prd_report_url`）：这类文档的内联 base64 截图可达 120MB，
+        `const P=[...]` 往往排在截图之后，8MB 探测窗口根本读不到；而菜单标记在文档前
+        20KB 内必定出现。是否真能解析，由 `extract_prd_report_sync` 拿全文再校验一次。
+        """
+        if not html_text:
+            return False
+        return 'id="menu"' in html_text and html_text.count('data-page') >= 2
+
+    @classmethod
+    def _parse_prd_parray(cls, html_text: str):
+        """解析编辑器版 PRD 报告页的内联 `const P=[...]`，返回模块列表。
+
+        为什么必须从 P 数组取：HTML 的 `#doc` 容器里**只有当前激活那一页**的静态正文，
+        其余 8 页靠 JS 切换渲染，静态解析只能拿到 1 页。
+
+        返回结构与 `_parse_prd_report` 保持一致（`[{'id','name','owner','summary','text'}]`），
+        以便复用 `_prd_page_specs`：一个页面 = 一个画布/需求模块。
+        """
+        m = _PRD_P_ARRAY_RE.search(html_text or '')
+        if not m:
+            return []
+        raw = _extract_js_balanced(html_text, m.start(1))
+        if not raw:
+            return []
+        data = None
+        # 实测是合法 JSON；去掉尾逗号再试一次，容忍手写导出时的轻微不合法。
+        for candidate in (raw, re.sub(r',\s*([}\]])', r'\1', raw)):
+            try:
+                data = json.loads(candidate)
+                break
+            except Exception:
+                data = None
+        if not isinstance(data, list):
+            logger.warning('[PRD报告页-编辑器版] const P 数组无法解析为 JSON，跳过')
+            return []
+
+        modules: List[Dict[str, Any]] = []
+        for i, p in enumerate(data):
+            if not isinstance(p, dict):
+                continue
+            name = str(p.get('name') or '').strip()
+            intro = str(p.get('intro') or '').strip()
+            # state_id → 状态名，用于给 req 条目补上可读的状态标签
+            state_names: Dict[str, str] = {}
+            for st in (p.get('states') or []):
+                if isinstance(st, (list, tuple)) and len(st) >= 2:
+                    state_names[str(st[0] or '')] = str(st[1] or '').strip()
+
+            lines: List[str] = []
+            if name:
+                lines.append(f'【页面】{name}')
+            if intro:
+                lines.append(f'【概述】{intro}')
+            common = [str(c).strip() for c in (p.get('common') or []) if str(c).strip()]
+            if common:
+                lines.append('【公共规则】')
+                lines.extend(f'- {c}' for c in common)
+            for req in (p.get('req') or []):
+                if not isinstance(req, (list, tuple)) or len(req) < 2:
+                    continue
+                sid = str(req[0] or '')
+                title = str(req[1] or '').strip()
+                items = req[2] if len(req) > 2 else []
+                if isinstance(items, str):
+                    items = [items]
+                items = [str(x).strip() for x in (items or []) if str(x).strip()]
+                label = state_names.get(sid) or sid
+                lines.append(('[状态:%s] %s' % (label, title)).strip() if title
+                             else '[状态:%s]' % label)
+                lines.extend(f'➢ {x}' for x in items)
+            text = '\n'.join(ln for ln in lines if ln.strip()).strip()
+            if not text:
+                continue
+            modules.append({
+                'id': str(p.get('id') or f'module-{i + 1}'),
+                'name': name or f'需求模块{i + 1}',
+                'owner': '',
+                'summary': intro,
+                'text': text,
+            })
+        return modules
+
+    # ---------- 通用文档兜底（未知 PRD 版式，第 N 种）----------
+    # 背景（2026-11-16）：自研 PRD 报告页**每个产品版本都会换一套类名**
+    # （requirement-module → doc-page → const P=[ → requirement-page），白名单式探测
+    # 每换一版就失效，报「未能识别该地址的内容格式」，11 天内改了 4 次。
+    # 真正稳定的特征是**形态**而不是类名：单文件大 HTML、无内联 pages 树、
+    # 剥离 base64 后仍有大量正文、每个页面对应一个 h1/h2。
+    # 因此这里提供与类名无关的兜底：宁可切得粗，也绝不返回 0 页。
+    _GENERIC_HEADING_RE = re.compile(r'<h([12])\b[^>]*>(.*?)</h\1>', re.S | re.I)
+    _GENERIC_BLOCK_RE = re.compile(r'<(section|article)\b[^>]*>', re.I)
+    _GENERIC_MIN_TEXT = 1200      # 可见正文低于该值视为非文档（避免把空壳页当需求）
+    _GENERIC_MIN_SEG = 40         # 单段正文低于该值视为目录项/装饰标题，跳过
+
+    @classmethod
+    def _parse_generic_document(cls, html_text: str):
+        """按文档形态切页，返回 ([{'id','name','owner','summary','text'}], [])。
+
+        切分优先级：
+          1. ≥2 个 h1/h2 → 每个标题到下一个标题之间为一页，标题即页名；
+          2. 否则 ≥2 个 section/article 且正文足够 → 按容器切，页名取块内首个标题；
+          3. 否则整篇作为 1 页「全文」。
+        内联 pages 页面树的单文件 H5 原型**不接管**（会返回空，让原 H5 路径继续）。
+        """
+        if not html_text:
+            return [], []
+        if _SINGLEFILE_H5_PAGES_RE.search(html_text):
+            return [], []
+        body = re.sub(r'<(script|style|template)\b[^>]*>.*?</\1>', ' ',
+                      html_text, flags=re.S | re.I)
+        body = re.sub(r'<!--.*?-->', ' ', body, flags=re.S)
+        full_text = cls._html_to_text(body)
+        if len(full_text) < cls._GENERIC_MIN_TEXT:
+            return [], []
+
+        modules: List[Dict[str, str]] = []
+
+        def _headings(level):
+            pat = re.compile(r'<h%d\b[^>]*>(.*?)</h%d>' % (level, level), re.S | re.I)
+            out = []
+            for m in pat.finditer(body):
+                name = cls._html_to_text(m.group(1)).strip()
+                if name:
+                    out.append((m.start(), name))
+            return out
+
+        # 优先按 h1 切（一页一块），h1 不足时才退到 h2：让 h2 留在页面正文内部，
+        # 避免把「版本范围/明确不做」这类小节切成独立画布（实测会 15 页拆成 27 页）。
+        h1s, h2s = _headings(1), _headings(2)
+        heads = h1s if len(h1s) >= 2 else (h2s if len(h2s) >= 2 else [])
+        if heads:
+            bounds = [pos for pos, _ in heads] + [len(body)]
+            for i, (pos, name) in enumerate(heads):
+                seg_text = cls._html_to_text(body[pos:bounds[i + 1]])
+                if len(seg_text) < cls._GENERIC_MIN_SEG:
+                    continue
+                modules.append({
+                    'id': '', 'name': name[:80], 'owner': '', 'summary': '',
+                    'text': seg_text,
+                })
+
+        if not modules:
+            blocks = [m.start() for m in cls._GENERIC_BLOCK_RE.finditer(body)]
+            if len(blocks) >= 2:
+                bounds = blocks + [len(body)]
+                for i in range(len(blocks)):
+                    seg = body[bounds[i]:bounds[i + 1]]
+                    seg_text = cls._html_to_text(seg)
+                    if len(seg_text) < cls._GENERIC_MIN_SEG:
+                        continue
+                    m_h = cls._GENERIC_HEADING_RE.search(seg)
+                    name = cls._html_to_text(m_h.group(2)).strip() if m_h else ''
+                    modules.append({
+                        'id': '', 'name': (name or f'区块{i + 1}')[:80], 'owner': '',
+                        'summary': '', 'text': seg_text,
+                    })
+
+        if modules:
+            # 同名段去重：同一页面常在「需求正文区」和「截图预览区」各渲染一次，
+            # 保留正文更长的那个（截图区通常只剩标题+导航文字）。
+            merged: Dict[str, Dict[str, str]] = {}
+            order: List[str] = []
+            for mod in modules:
+                key = re.sub(r'\s+', '', mod['name'])
+                if key not in merged:
+                    merged[key] = mod
+                    order.append(key)
+                elif len(mod['text']) > len(merged[key]['text']):
+                    merged[key] = mod
+            return [merged[k] for k in order], []
+
+        return [{'id': '', 'name': '全文', 'owner': '', 'summary': '', 'text': full_text}], []
+
     @classmethod
     def _prd_page_specs(cls, modules, proto_titles):
         """把 (需求模块, 页面标题) 组装成落库页规格。
@@ -1534,23 +1930,31 @@ class ModaoExtractor:
             # 命中 PRD 特征即可返回，避免无谓读完 100MB。
             buf = []
             size = 0
-            limit = 8 * 1024 * 1024  # 最多扫 8MB 就够命中特征（模块/卡片通常在文档中前部）
+            # ⚠️ 2026-11-16：原实现「读满 8MB 没命中就 return False」，但新版 PRD
+            # （Lovin 1.3.16）的正文在 10MB 之后——前面 11MB 全是内联 base64 截图，
+            # 于是必然漏判。改为扫到命中或读满 64MB 上限为止，命中即提前返回。
+            limit = 64 * 1024 * 1024
             for chunk in resp.iter_content(chunk_size=65536):
                 if not chunk:
                     break
                 buf.append(chunk)
                 size += len(chunk)
                 joined = b''.join(buf).decode('utf-8', 'ignore')
-                if not ModaoExtractor._is_prd_report_html(joined):
-                    if size >= limit:
-                        return False
-                    continue
-                return True
+                # 编辑器版额外用「页面菜单」提前认定：其 `const P=[...]` 常在几十 MB
+                # 内联截图之后，只靠 _is_prd_report_html 会漏判。
+                if (ModaoExtractor._is_prd_report_html(joined)
+                        or ModaoExtractor._is_prd_parray_menu(joined)):
+                    return True
+                if size >= limit:
+                    break
             joined = b''.join(buf).decode('utf-8', 'ignore')
-            if length and size < length:
-                # 未读完且特征未命中：降级为一次全文判断（少数模块在文档尾部的情况）
-                return False
-            return ModaoExtractor._is_prd_report_html(joined)
+            stripped = _DATA_URI_RE.sub(' [IMG] ', joined)
+            if ModaoExtractor._is_prd_report_html(stripped):
+                return True
+            # 未知版式：只要有足够正文、且不是内联 pages 的 H5 原型，也按文档型处理
+            # （由 extract_prd_report_sync 走通用兜底解析），避免又落回「未识别格式」。
+            modules, _titles = ModaoExtractor._parse_generic_document(stripped)
+            return bool(modules)
         except Exception:
             return False
 
@@ -1603,17 +2007,45 @@ class ModaoExtractor:
                 f'文档较大（{raw_len // 1024 // 1024}MB，其中绝大部分为内嵌截图），'
                 f'已跳过截图仅提取需求正文')
 
+        # ⚠️ 2026-11-16：未知版式走通用文档兜底，不再直接判失败。
+        # 历史上每个新 PRD 模板（1.2.20 / 1.3.0 / 1.3.10 / 1.3.14 / 1.3.16）都要改一次代码，
+        # 白名单式探测注定跟不上模板改版；这里改为「先认已知版式，认不出就按形态切页」。
+        _generic_mode = False
+        _parray = False
         if not self._is_prd_report_html(html_text):
-            return {'run_id': self.run_id, 'url': url, 'pages': pages,
-                    'warnings': warnings + ['未识别为 PRD 报告页格式']}
+            modules, proto_titles = self._parse_generic_document(html_text)
+            if not modules:
+                return {'run_id': self.run_id, 'url': url, 'pages': pages,
+                        'warnings': warnings + [
+                            '未识别为 PRD 报告页格式，且正文内容过少'
+                            f'（可见文本不足 {self._GENERIC_MIN_TEXT} 字）']}
+            _generic_mode = True
+            warnings.append(
+                '未识别到具体 PRD 版式，已按「通用文档结构」解析（按页面标题切分）。'
+                '页名与归属建议在「校验画布模块」中确认；'
+                '若切分不理想，请把该文档地址反馈给研发以新增版式支持')
+            logger.warning(f'[PRD报告页] 未知版式 → 通用文档兜底，解析出 {len(modules)} 页')
 
-        modules, proto_titles = self._parse_prd_report(html_text)
-        if not modules and not proto_titles:
-            return {'run_id': self.run_id, 'url': url, 'pages': pages,
-                    'warnings': warnings + ['未解析出需求模块或原型页面清单']}
-
-        logger.info(f'[PRD报告页] 解析到 {len(modules)} 个需求模块、'
-                    f'{len(proto_titles)} 个原型页面标题')
+        # 两种承载方式分支：编辑器版正文在内联 `const P=[...]`，doc-page 版正文在 HTML 结构里。
+        # 静态 HTML 的 `#doc` 只有当前激活页，编辑器版必须走 P 数组，否则只能拿到 1 页。
+        _parray = (not _generic_mode) and self._is_prd_parray_html(html_text)
+        if _generic_mode:
+            pass
+        elif _parray:
+            modules = self._parse_prd_parray(html_text)
+            proto_titles = []
+            if not modules:
+                return {'run_id': self.run_id, 'url': url, 'pages': pages,
+                        'warnings': warnings
+                        + ['编辑器版 PRD 报告页未解析出任何页面（内联 const P 为空或不可解析）']}
+            logger.info(f'[PRD报告页-编辑器版] 解析到 {len(modules)} 个需求页面')
+        else:
+            modules, proto_titles = self._parse_prd_report(html_text)
+            if not modules and not proto_titles:
+                return {'run_id': self.run_id, 'url': url, 'pages': pages,
+                        'warnings': warnings + ['未解析出需求模块或原型页面清单']}
+            logger.info(f'[PRD报告页] 解析到 {len(modules)} 个需求模块、'
+                        f'{len(proto_titles)} 个原型页面标题')
 
         specs = self._prd_page_specs(modules, proto_titles)
         for idx, sp in enumerate(specs, 1):
@@ -1635,7 +2067,9 @@ class ModaoExtractor:
                 # 这些条目是需求模块（名字可能含「引导/登录」等模板关键词，
                 # 但内容是真实需求），不要按原型模板页的启发式丢弃。
                 # 原型画布（墨刀/webshare/Axure）不带此标记，行为完全不变。
-                'prd_module': True,
+                # 通用兜底模式下版式未知，不享受该豁免（避免把无关页面当需求保留）。
+                'prd_module': not _generic_mode,
+                'generic_document': _generic_mode,
                 'annotations': [],
                 'screenshot': '',
                 'screenshot_segments': [],
@@ -1644,12 +2078,24 @@ class ModaoExtractor:
                 'extraction_warnings': [],
             })
         warnings.append(
-            f'PRD 报告页解析完成：{len(modules)} 个需求模块'
+            f'PRD 报告页解析完成：{len(modules)} 个'
+            + ('需求页面' if _parray else '需求模块')
             + (f'、{len(proto_titles)} 个原型页面标题' if proto_titles else '')
             + '（内嵌截图未做识别，如需图片内容请另行提供）')
 
         result: Dict[str, Any] = {
-            'run_id': self.run_id, 'url': url, 'pages': pages, 'warnings': warnings}
+            'run_id': self.run_id, 'url': url, 'pages': pages, 'warnings': warnings,
+            # 归因元数据：同一份原型两次读取结果不同时，先看这里区分
+            # 「模型/温度变了」还是「解析代码变了」，不必再靠猜。
+            'generation_meta': {
+                'prompt_version': MODAO_EXTRACT_PROMPT_VERSION,
+                'parser': 'generic_document' if _generic_mode else ('p_array' if _parray else 'prd_report'),
+                'fusion_model': getattr(fusion_config, 'model_name', '') if fusion_config else '',
+                'fusion_temperature': EXTRACT_TEMPERATURE,
+                'dual_fusion': bool(dual_fusion),
+                'extracted_at': datetime.now().isoformat(timespec='seconds'),
+            },
+        }
 
         # 纯 DOM 融合：本格式没有截图，融合实际只跑 DOM 一路。
         # 必须产出 fused_requirements，否则阶段0「融合需求为空」门禁会阻断该格式。
@@ -1715,7 +2161,8 @@ class ModaoExtractor:
                     user_agent=('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
                                 '(KHTML, like Gecko) Chrome/124.0 Safari/537.36'))
                 page = await context.new_page()
-                await page.goto(url, wait_until='networkidle', timeout=60000)
+                await page.goto(url, wait_until='domcontentloaded', timeout=60000)
+                await page.wait_for_timeout(1000)
                 # 左侧目录懒渲染：先等 .nav-item 出现，再交给 _read_nav_directory 做稳定性采样
                 try:
                     await page.wait_for_selector('.nav-item', timeout=15000, state='attached')
@@ -1787,26 +2234,36 @@ class ModaoExtractor:
         return out;
     }'''
 
-    _NAV_DIRECTORY_JS = '''() => {
+    _NAV_DIRECTORY_JS = r'''() => {
         // 从左侧目录（.nav-group 分组标题 + .nav-item 可点击条目）读取权威页面清单。
-        // 单文件报告页的 .nav-item 形如：
-        //   <button class="nav-item" onclick="vDirectory('search')">搜索</button>
-        // onclick 里的参数就是页面真实 id（与 render()/retained 一致），
-        // 而显示文本是作者定义的模块名 —— 这就是需求的真实目录结构。
+        // 增加 isVisible 过滤，确保与肉眼可见页面 100% 一致（自动剔除 hidden/display:none/存档节点）
+        const isVisible = (el) => {
+            if (!el) return false;
+            if (el.hidden) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+            if (el.offsetParent === null && style.position !== 'fixed') return false;
+            return true;
+        };
         const groups = [];
         const nodes = Array.from(document.querySelectorAll('.nav-group, .nav-item'));
         let cur = '';
         for (const el of nodes) {
+            if (!isVisible(el)) continue;
             if (el.classList && el.classList.contains('nav-group')) {
                 cur = (el.innerText || '').trim();
                 continue;
             }
             const oc = el.getAttribute('onclick') || '';
-            const m = oc.match(/v(?:Directory|Go)\\(['"]([^'"]+)['"]\\)/);
+            const m = oc.match(/(?:vDirectory|render|go|showPage|switchPage)\s*\(\s*['"]([^'"]+)['"]/);
+            let pid = m ? m[1] : '';
+            if (!pid && el.dataset) {
+                pid = el.dataset.id || el.dataset.page || '';
+            }
             groups.push({
                 group: cur,
                 title: (el.innerText || '').trim(),
-                id: m ? m[1] : '',
+                id: pid,
                 active: el.classList.contains('active'),
             });
         }
@@ -1957,7 +2414,8 @@ class ModaoExtractor:
 
     async def _capture_singlefile_h5_session(self, url: str, pages_meta: List[Dict[str, Any]],
                                             cookie_dict: Optional[Dict[str, str]] = None,
-                                            prototype_id: Optional[int] = None):
+                                            prototype_id: Optional[int] = None,
+                                            target_set: Optional[set] = None) -> Tuple[Dict[str, str], Dict[int, Dict[str, Any]], Optional[List[Dict[str, Any]]]]:
         """单次 Playwright 会话快速连拍所有主页面与子状态全景截图，同时读取屏幕 innerText。
         避免对每个状态反复 launch 浏览器。保持全景视口截图，绝不裁切需求信息。
 
@@ -1985,12 +2443,66 @@ class ModaoExtractor:
                     await context.add_cookies(cookies)
 
                 page = await context.new_page()
-                await page.goto(url, wait_until='networkidle', timeout=60000)
+                await page.goto(url, wait_until='domcontentloaded', timeout=60000)
+                await page.wait_for_timeout(1000)
                 # 左侧目录懒渲染：先等 .nav-item 出现，再交给 _read_nav_directory 做稳定性采样
                 try:
                     await page.wait_for_selector('.nav-item', timeout=15000, state='attached')
                 except Exception:
                     logger.info('[单文件H5] 未等到 .nav-item 出现（可能非目录式原型）')
+
+                # 页面清单以左侧目录（nav-group + nav-item，且为真实可见节点）为准
+                nav_meta = None
+                try:
+                    nav_meta = await self._read_nav_directory(page)
+                except Exception as e:
+                    logger.warning('读取左侧目录失败: %s', e)
+                if not nav_meta:
+                    try:
+                        _c = await page.evaluate(
+                            "() => ({nav: document.querySelectorAll('.nav-item').length,"
+                            " grp: document.querySelectorAll('.nav-group').length})")
+                    except Exception:
+                        _c = {}
+                    logger.warning('[单文件H5] 左侧目录不可用（nav-item=%s, nav-group=%s），'
+                                   '退回运行时清单', _c.get('nav'), _c.get('grp'))
+                if nav_meta:
+                    pages_meta = nav_meta
+                    # 如果提供了 target_set，按目标画布收敛
+                    if target_set:
+                        named = []
+                        for _m in pages_meta:
+                            _t = _m.get('title') or ''
+                            _g = _m.get('group') or ''
+                            _pn = f'{_g}-{_t}' if _g else _t
+                            if _pn in target_set:
+                                named.append(_m)
+                        if not named:
+                            for _m in pages_meta:
+                                _t = (_m.get('title') or '').strip()
+                                if any(_t and _t in _tn for _tn in target_set) or any(_tn and _tn in _t for _tn in target_set):
+                                    named.append(_m)
+                        if named:
+                            pages_meta = named
+                    # 用运行时清单补充每个页面的 states（状态清单）
+                    try:
+                        runtime_meta = await self._read_runtime_pages(page)
+                    except Exception:
+                        runtime_meta = None
+                    if runtime_meta:
+                        _st_map = {str(m.get('id')): (m.get('states') or [])
+                                   for m in runtime_meta if m.get('id')}
+                        for m in pages_meta:
+                            mid = str(m.get('id') or '')
+                            if mid in _st_map and not m.get('states'):
+                                m['states'] = _st_map[mid]
+                else:
+                    try:
+                        runtime_meta = await self._read_runtime_pages(page)
+                        if runtime_meta:
+                            pages_meta = runtime_meta
+                    except Exception as e:
+                        logger.warning('读取运行时页面清单失败: %s', e)
 
                 # ⚠️ 2026-11-04：页面清单以**左侧目录（nav-group + nav-item）为准**。
                 #
@@ -2049,12 +2561,10 @@ class ModaoExtractor:
                     _raise_if_terminated(prototype_id)
                     pid = meta.get('id') or f'page{idx}'
                     states = meta.get('states') or []
-                    page_entry = {'default_shot': None, 'state_shots': []}
+                    page_entry = {'default_shot': None, 'state_shots': [], 'spec_text': ''}
 
                     # 1. 切换并拍摄默认态全景
-                    # 说明（2026-11-04 修正）：优先点击左侧目录条目（真实用户操作路径，
-                    # 实测 33/33 可点），render() 仅作兜底 —— 该页面对 qa-* 有答题守卫、
-                    # 对已废弃 id 有 retained 回落，直接 render 并不可靠。
+                    # 说明：优先点击左侧目录条目（真实用户操作路径），render() 与 vDirectory 仅作兜底
                     switched = False
                     try:
                         switched = await self._click_nav_entry(page, meta)
@@ -2062,18 +2572,48 @@ class ModaoExtractor:
                         logger.warning(f"页面[{pid}] 点击目录条目失败: {e}")
                     if not switched:
                         try:
-                            await page.evaluate(f"render('{pid}')")
+                            for js in (
+                                f"if (typeof vDirectory === 'function') vDirectory('{pid}'); else if (typeof render === 'function') render('{pid}')",
+                                f"render('{pid}')",
+                            ):
+                                try:
+                                    await page.evaluate(js)
+                                    break
+                                except Exception:
+                                    continue
                             await page.wait_for_timeout(250)
                         except Exception as e:
                             logger.warning(f"页面[{pid}] render 失败: {e}")
 
-                    # 读取屏幕文本
+                    # 读取屏幕文本及运行时渲染的需求说明正文（兼容动态脚本注入的 spec/templates）
                     try:
-                        stxt = await page.evaluate("""() => {
-                            const el = document.querySelector('.phone') || document.querySelector('.screen') || document.body;
-                            return el ? (el.innerText || el.textContent || '') : '';
-                        }""")
-                        screen_texts[pid] = (stxt or '').strip()
+                        dom_pair = await page.evaluate("""(pid) => {
+                            const phoneEl = document.querySelector('.phone') || document.querySelector('.screen');
+                            const phoneTxt = phoneEl
+                                ? (phoneEl.innerText || phoneEl.textContent || '')
+                                : (document.body ? (document.body.innerText || '') : '');
+                            let specTxt = '';
+                            const specEl = document.querySelector('#notes, .notes, #specBody, #specContent, #spec, .spec-body, .spec-content, .spec');
+                            if (specEl && specEl !== phoneEl && (!phoneEl || !phoneEl.contains(specEl))) {
+                                specTxt = specEl.innerText || specEl.textContent || '';
+                            } else {
+                                const rawSpec = (typeof specEdits !== 'undefined' && specEdits && specEdits[pid])
+                                    || (typeof defaultSpecs !== 'undefined' && defaultSpecs && defaultSpecs[pid])
+                                    || (typeof templates !== 'undefined' && templates && templates[pid])
+                                    || '';
+                                if (typeof rawSpec === 'string' && rawSpec) {
+                                    const tmp = document.createElement('div');
+                                    tmp.innerHTML = rawSpec;
+                                    specTxt = tmp.innerText || tmp.textContent || '';
+                                }
+                            }
+                            return {
+                                phone: (phoneTxt || '').trim(),
+                                spec: (specTxt || '').trim()
+                            };
+                        }""", pid)
+                        screen_texts[pid] = (dom_pair.get('phone') or '').strip()
+                        page_entry['spec_text'] = (dom_pair.get('spec') or '').strip()
                     except Exception:
                         screen_texts[pid] = ''
 
@@ -2322,12 +2862,21 @@ class ModaoExtractor:
         shot_manifest: Dict[int, Dict[str, Any]] = {}
         try:
             screen_texts, shot_manifest, _effective_meta = asyncio.run(
-                self._capture_singlefile_h5_session(url, pages_meta, cookie_dict=cookie_dict, prototype_id=_proto_id)
+                self._capture_singlefile_h5_session(
+                    url, pages_meta, cookie_dict=cookie_dict,
+                    prototype_id=_proto_id, target_set=_target_set
+                )
             )
             # 会话内可能用左侧目录覆盖了页面清单，必须取回实际使用的那一份，
             # 否则下面组装仍用正则解析出的旧清单（含大量已废弃 id）。
             if _effective_meta:
                 pages_meta = _effective_meta
+            # 补充运行时新增/修改的页面标题与分组到全局导航剔除集
+            for _m in pages_meta:
+                for _k in ('title', 'group'):
+                    _v = str(_m.get(_k) or '').strip()
+                    if _v:
+                        h5_global_lines.add(_v)
         except Exception as e:
             logger.warning(f'单文件H5 会话截图连拍失败，回退为空: {e}')
 
@@ -2353,8 +2902,11 @@ class ModaoExtractor:
                 page_name = f'{group}-{title}' if group else title
                 tpl_html = templates.get(pid, '')
                 dom_text = ''
-                if isinstance(tpl_html, str):
+                if isinstance(tpl_html, str) and tpl_html.strip():
                     dom_text = html.unescape(_TAG_RE.sub(' ', tpl_html)).strip()
+                rt_spec = ((shot_manifest.get(idx) or {}).get('spec_text') or '').strip()
+                if rt_spec:
+                    dom_text = rt_spec
                 stxt = (screen_texts.get(pid) or '').strip()
                 if stxt:
                     dom_text = (dom_text + '\n[手机界面] ' + stxt).strip()
@@ -2364,7 +2916,7 @@ class ModaoExtractor:
                 page_vision_summary = vdata.get('visual_summary', '')
                 page_vision_artifacts = list(vdata.get('visual_artifacts') or [])
 
-                # 融合子状态增量视觉文本与组件坐标
+                # 融合子状态增量视觉文本与组件坐标（行级去重：剔除已在主图/前序状态出现的重复行，防止视觉批次膨胀）
                 states_info = vdata.get('states_data', [])
                 for st_item in states_info:
                     st_name = st_item.get('state')
@@ -2373,16 +2925,18 @@ class ModaoExtractor:
                     if st_sum and st_sum != '(无结构变更)':
                         page_vision_summary = (page_vision_summary + f'\n[状态:{st_name}]\n' + st_sum).strip()
                     if st_txt:
-                        vision_text = (vision_text + f'\n[状态:{st_name}]\n' + st_txt).strip()
+                        dedup_st_txt = _dedup_state_vision_text(vision_text, st_txt)
+                        if dedup_st_txt:
+                            vision_text = (vision_text + f'\n[状态:{st_name}]\n' + dedup_st_txt).strip()
                     if st_item.get('artifacts'):
                         page_vision_artifacts.extend(st_item['artifacts'])
 
-                # 代表截图优先取状态截图或默认全景
+                # 代表截图优先取默认全景主图（保证画布主展示位为页面默认常态全貌，子状态截图用于增量视觉分析）
                 entry = shot_manifest.get(idx) or {}
-                st_shots = entry.get('state_shots', [])
-                shot_file = st_shots[-1]['shot_path'] if st_shots else entry.get('default_shot')
+                shot_file = entry.get('default_shot')
                 if not shot_file or not os.path.exists(shot_file):
-                    shot_file = entry.get('default_shot')
+                    st_shots = entry.get('state_shots', [])
+                    shot_file = st_shots[0]['shot_path'] if st_shots else None
                 screenshot_path = os.path.relpath(shot_file, self.media_root) if shot_file and os.path.exists(shot_file) else ''
 
                 vision_attempted = bool(vision_config)
@@ -2448,7 +3002,12 @@ class ModaoExtractor:
                         '画布无有效正文内容，未纳入需求分析')
                     _sig_map.setdefault('__blank__' + str(pg.get('page_no')), []).append(pg)
                     continue
-                _sig = hashlib.sha256(_stxt.encode('utf-8')).hexdigest()
+                # 画面指纹：结合手机屏幕文本与需求说明(dom_text)综合计算；
+                # 只有当屏幕文本与右侧需求说明完全相同时才归并为同一画面，
+                # 避免「屏幕相同但需求说明独立」(如首页角色分类设置)被误当作重复页丢弃。
+                _dtxt = (pg.get('dom_text') or '').strip()
+                _comb = f"{_stxt}\n---\n{_dtxt}"
+                _sig = hashlib.sha256(_comb.encode('utf-8')).hexdigest()
                 _sig_map.setdefault(_sig, []).append(pg)
 
             _merged: List[Dict[str, Any]] = []
@@ -2511,7 +3070,11 @@ class ModaoExtractor:
         fused_requirements: List[Dict[str, Any]] = []
         if dual_fusion and fusion_config:
             try:
-                fused_requirements = asyncio.run(self.dual_fusion_requirements(pages, fusion_config))
+                fused_requirements = asyncio.run(
+                    self.dual_fusion_requirements(pages, fusion_config, prototype_id=_proto_id)
+                )
+            except ModaoTerminateError:
+                raise
             except Exception as e:
                 logger.warning(f'单文件H5 双路融合失败（已跳过）: {e}')
                 warnings.append(f'双路融合失败（已跳过）: {e}')
@@ -4347,7 +4910,8 @@ class ModaoExtractor:
                 {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{b64}'}},
             ]}]
             result = await AIModelService.call_openai_compatible_api(
-                vision_config, messages, max_tokens=4000
+                vision_config, messages, max_tokens=4000,
+                temperature=EXTRACT_TEMPERATURE
             )
             raw = result['choices'][0]['message']['content'].strip()
             _ocr_elapsed = _t.time() - _ocr_t0
@@ -4384,7 +4948,8 @@ class ModaoExtractor:
                     {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{b64}'}},
                 ]}]
                 retry_result = await AIModelService.call_openai_compatible_api(
-                    vision_config, retry_messages, max_tokens=4000
+                    vision_config, retry_messages, max_tokens=4000,
+                    temperature=EXTRACT_TEMPERATURE
                 )
                 retry_raw = retry_result['choices'][0]['message']['content'].strip()
                 retry_payload = self._parse_visual_payload(retry_raw)
@@ -4419,7 +4984,8 @@ class ModaoExtractor:
                     {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{b64}'}},
                 ]}]
                 state_result = await AIModelService.call_openai_compatible_api(
-                    vision_config, state_messages, max_tokens=4000
+                    vision_config, state_messages, max_tokens=4000,
+                    temperature=EXTRACT_TEMPERATURE
                 )
                 state_raw = state_result['choices'][0]['message']['content'].strip()
                 state_payload = self._parse_visual_payload(state_raw)
@@ -4545,6 +5111,8 @@ class ModaoExtractor:
         fusion_config: 具备文本能力的 AIModelConfig（如 analyzer）。
         返回融合需求数组（含 sources/confidence/evidence）。失败返回空列表，不抛异常。
         """
+        if prototype_id is None:
+            prototype_id = getattr(self, 'prototype_id', None)
         _raise_if_terminated(prototype_id)
         if not fusion_config:
             return []
@@ -4573,38 +5141,77 @@ class ModaoExtractor:
         if not dom_all and not vis_all:
             _dbg = '[FUSION] both dom/vis empty -> return []\n'
             print(_dbg, flush=True)
-            with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df: _df.write(_dbg)
+            if getattr(self, 'shot_dir', None):
+                    try:
+                        with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df: _df.write(_dbg)
+                    except Exception: pass
             return []
         _dbg = f'[FUSION] START dom_pages={len(dom_all)} vis_pages={len(vis_all)} dom_total={dom_total}\n'
         print(_dbg, flush=True)
-        with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df: _df.write(_dbg)
-        # 并行优化：DOM 抽取与视觉抽取两路输入完全独立，用 gather 同时发起，
-        # 把两次串行 LLM 调用压缩为一次（耗时 ≈ max(dom, vis) 而非 sum），最后再融合。
+        if getattr(self, 'shot_dir', None):
+                    try:
+                        with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df: _df.write(_dbg)
+                    except Exception: pass
+        # 共享信号量控制总并发：DOM 抽取与视觉抽取两路及内部批次共用同一 Semaphore，
+        # 避免内外层并发叠加触发 API 429 限流，同时消灭多批次串行排队。
+        shared_sem = asyncio.Semaphore(DUAL_EXTRACT_CONCURRENCY)
         if dom_all and vis_all:
             dom_reqs, vis_reqs = await asyncio.gather(
-                self._dual_extract_one(AIModelService, fusion_config, dom_all),
-                self._dual_extract_one(AIModelService, fusion_config, vis_all),
+                self._dual_extract_one(
+                    AIModelService, fusion_config, dom_all,
+                    sem=shared_sem, prototype_id=prototype_id, path_label='dom'
+                ),
+                self._dual_extract_one(
+                    AIModelService, fusion_config, vis_all,
+                    sem=shared_sem, prototype_id=prototype_id, path_label='vis'
+                ),
             )
         elif dom_all:
-            dom_reqs = await self._dual_extract_one(AIModelService, fusion_config, dom_all)
+            dom_reqs = await self._dual_extract_one(
+                AIModelService, fusion_config, dom_all,
+                sem=shared_sem, prototype_id=prototype_id, path_label='dom'
+            )
             vis_reqs = []
         else:
             dom_reqs = []
-            vis_reqs = await self._dual_extract_one(AIModelService, fusion_config, vis_all)
-        fused = await self._dual_fuse(AIModelService, fusion_config, dom_reqs, vis_reqs, dom_total)
+            vis_reqs = await self._dual_extract_one(
+                AIModelService, fusion_config, vis_all,
+                sem=shared_sem, prototype_id=prototype_id, path_label='vis'
+            )
+        fused = await self._dual_fuse(
+            AIModelService, fusion_config, dom_reqs, vis_reqs, dom_total,
+            sem=shared_sem, prototype_id=prototype_id
+        )
         _dbg = f'[FUSION] END total_fused={len(fused)}\n'
         print(_dbg, flush=True)
-        with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df: _df.write(_dbg)
+        if getattr(self, 'shot_dir', None):
+                    try:
+                        with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df: _df.write(_dbg)
+                    except Exception: pass
         return fused
 
-    async def _dual_extract_one(self, aim_service, fusion_config, blocks):
-        """单路分批抽取；按完整页面分组，禁止整体截断导致尾部页面丢失。"""
+    async def _dual_extract_one(self, aim_service, fusion_config, blocks,
+                                sem: Optional[asyncio.Semaphore] = None,
+                                prototype_id: Optional[int] = None,
+                                path_label: str = 'extract'):
+        """单路分批抽取；按完整页面分组，使用信号量受控并发 + 固定下标槽位归位，100% 保证输出顺序与串行一致。"""
+        _raise_if_terminated(prototype_id)
         batches = []
         current = []
         current_len = 0
         for block in blocks:
-            # 单页异常超长时按字符切片，但每片都保留原页面标题。
-            pieces = [block[i:i + 10000] for i in range(0, len(block), 10000)] or ['']
+            block_str = block or ''
+            # 单页异常超长时按字符切片，并为后续分片补齐原页面标题头，防止跨片丢失页面归属。
+            header_prefix = ''
+            first_nl = block_str.find('\n')
+            if block_str.startswith('### ') and first_nl != -1:
+                header_prefix = block_str[:first_nl + 1]
+            raw_pieces = [block_str[i:i + 10000] for i in range(0, len(block_str), 10000)] or ['']
+            pieces = []
+            for p_idx, piece in enumerate(raw_pieces):
+                if p_idx > 0 and header_prefix and not piece.startswith('### '):
+                    piece = header_prefix + piece
+                pieces.append(piece)
             for piece in pieces:
                 if current and current_len + len(piece) > 12000:
                     batches.append(current)
@@ -4614,28 +5221,66 @@ class ModaoExtractor:
         if current:
             batches.append(current)
 
-        requirements = []
-        for batch_no, batch in enumerate(batches, 1):
-            messages = [
-                {'role': 'system', 'content': DUAL_EXTRACT_PROMPT},
-                {'role': 'user', 'content': f'批次 {batch_no}/{len(batches)} 页面内容:\n' + '\n\n'.join(batch)},
-            ]
-            try:
-                result = await aim_service.call_openai_compatible_api(
-                    fusion_config, messages, max_tokens=16000)
-                content = (result['choices'][0]['message']['content'] or '') if result else ''
-                parsed = _parse_llm_json_array(content)
-                _dbg = (f'[FUSION] extract_batch {batch_no}/{len(batches)} '
-                        f'raw_len={len(content)} parsed={len(parsed)}\n')
-                print(_dbg, flush=True)
-                with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df: _df.write(_dbg)
-                requirements.extend(parsed)
-            except Exception as e:
-                raise RuntimeError(f'双路抽取第 {batch_no}/{len(batches)} 批失败: {e}') from e
+        if not batches:
+            return []
+
+        effective_sem = sem or asyncio.Semaphore(DUAL_EXTRACT_CONCURRENCY)
+        total_batches = len(batches)
+        # 预分配固定长度槽位：batch_results[idx] 永远对应第 idx+1 批，消除并发返回快慢导致的乱序
+        batch_results: List[List[Dict[str, Any]]] = [[] for _ in range(total_batches)]
+
+        async def _run_batch(idx: int, batch_no: int, batch: List[str]):
+            _raise_if_terminated(prototype_id)
+            async with effective_sem:
+                _raise_if_terminated(prototype_id)
+                messages = [
+                    {'role': 'system', 'content': DUAL_EXTRACT_PROMPT},
+                    {'role': 'user', 'content': f'批次 {batch_no}/{total_batches} 页面内容:\n' + '\n\n'.join(batch)},
+                ]
+                last_err = None
+                for attempt in range(2):
+                    _raise_if_terminated(prototype_id)
+                    try:
+                        t_b0 = time.time()
+                        result = await aim_service.call_openai_compatible_api(
+                            fusion_config, messages, max_tokens=16000,
+                            temperature=EXTRACT_TEMPERATURE)
+                        content = (result['choices'][0]['message']['content'] or '') if result else ''
+                        parsed = _parse_llm_json_array(content)
+                        elapsed = time.time() - t_b0
+                        _dbg = (f'[FUSION] extract_batch {batch_no}/{total_batches} ({path_label}) '
+                                f'raw_len={len(content)} parsed={len(parsed)} elapsed={elapsed:.1f}s\n')
+                        print(_dbg, flush=True)
+                        if getattr(self, 'shot_dir', None):
+                            try:
+                                with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df:
+                                    _df.write(_dbg)
+                            except Exception:
+                                pass
+                        batch_results[idx] = parsed
+                        return
+                    except ModaoTerminateError:
+                        raise
+                    except Exception as e:
+                        last_err = e
+                        if attempt == 0:
+                            await asyncio.sleep(1.5)
+                raise RuntimeError(f'双路抽取第 {batch_no}/{total_batches} 批失败: {last_err}') from last_err
+
+        await asyncio.gather(*[
+            _run_batch(i, i + 1, batch)
+            for i, batch in enumerate(batches)
+        ])
+
+        requirements: List[Dict[str, Any]] = []
+        for sub in batch_results:
+            requirements.extend(sub)
         return requirements
 
-    async def _dual_fuse(self, aim_service, fusion_config, dom_reqs, vis_reqs, dom_len):
-        """交叉融合两路需求数组；解析失败/截断时降级为两路并集，避免整体读取被阻断。"""
+    async def _dual_fuse_single_batch(self, aim_service, fusion_config, dom_reqs, vis_reqs, dom_len,
+                                      batch_label: str = '1/1', prototype_id: Optional[int] = None):
+        """单批次交叉融合；当输出因截断无法解析时降级为该批次内的两路并集。"""
+        _raise_if_terminated(prototype_id)
         if not dom_reqs and not vis_reqs:
             return []
         user = (
@@ -4649,26 +5294,154 @@ class ModaoExtractor:
         ]
         try:
             result = await aim_service.call_openai_compatible_api(
-                fusion_config, messages, max_tokens=16000)
+                fusion_config, messages, max_tokens=16000,
+                temperature=EXTRACT_TEMPERATURE)
             content = (result['choices'][0]['message']['content'] or '') if result else ''
             parsed = _parse_llm_json_array(content)
-            _dbg = (f'[FUSION] fuse_reqs dom={len(dom_reqs)} vis={len(vis_reqs)} '
+            _dbg = (f'[FUSION] fuse_reqs ({batch_label}) dom={len(dom_reqs)} vis={len(vis_reqs)} '
                     f'raw_len={len(content)} parsed={len(parsed)}\n')
             print(_dbg, flush=True)
-            with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df: _df.write(_dbg)
+            if getattr(self, 'shot_dir', None):
+                try:
+                    with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df:
+                        _df.write(_dbg)
+                except Exception:
+                    pass
             if parsed:
                 return parsed
-            # 融合输出无法解析（多为输出被 max_tokens 截断）：降级为两路并集，
-            # 保证阶段0门禁不因一次性解析失败而把整轮读取判失败。
-            _dbg2 = '[FUSION] fuse parse failed -> fallback to union of two paths\n'
+            _dbg2 = f'[FUSION] fuse parse failed ({batch_label}) -> fallback to union of two paths\n'
             print(_dbg2, flush=True)
-            with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df: _df.write(_dbg2)
+            if getattr(self, 'shot_dir', None):
+                try:
+                    with open(os.path.join(self.shot_dir, '_fusion_debug.log'), 'a') as _df:
+                        _df.write(_dbg2)
+                except Exception:
+                    pass
             return list(dom_reqs or []) + list(vis_reqs or [])
+        except ModaoTerminateError:
+            raise
         except Exception as e:
             raise RuntimeError(f'双路交叉融合失败: {e}') from e
 
+    async def _dual_fuse(self, aim_service, fusion_config, dom_reqs, vis_reqs, dom_len,
+                         sem: Optional[asyncio.Semaphore] = None,
+                         prototype_id: Optional[int] = None):
+        """交叉融合两路需求数组；超过阈值时按所属页面/模块归组分批并发融合，防止单次输出超出 max_tokens 截断。"""
+        _raise_if_terminated(prototype_id)
+        if not dom_reqs and not vis_reqs:
+            return []
+        total_items = len(dom_reqs or []) + len(vis_reqs or [])
+        if total_items <= DUAL_FUSE_BATCH_LIMIT:
+            return await self._dual_fuse_single_batch(
+                aim_service, fusion_config, dom_reqs, vis_reqs, dom_len,
+                batch_label='1/1', prototype_id=prototype_id
+            )
+
+        # 按页面/模块归桶，确保同一页面的 DOM 需求与视觉需求在同一个批次内交叉比对
+        def _req_key(item: Any) -> str:
+            if isinstance(item, dict):
+                sp = item.get('source_pages')
+                if isinstance(sp, list) and sp and str(sp[0]).strip():
+                    return str(sp[0]).strip()
+                mod = str(item.get('module') or '').strip()
+                if mod:
+                    return mod
+            return '__default__'
+
+        group_order: List[str] = []
+        dom_by_key: Dict[str, List[Any]] = {}
+        vis_by_key: Dict[str, List[Any]] = {}
+        for r in (dom_reqs or []):
+            k = _req_key(r)
+            if k not in dom_by_key and k not in vis_by_key:
+                group_order.append(k)
+            dom_by_key.setdefault(k, []).append(r)
+        for r in (vis_reqs or []):
+            k = _req_key(r)
+            if k not in dom_by_key and k not in vis_by_key:
+                group_order.append(k)
+            vis_by_key.setdefault(k, []).append(r)
+
+        fuse_batches: List[tuple] = []
+        cur_dom: List[Any] = []
+        cur_vis: List[Any] = []
+        for k in group_order:
+            k_dom = dom_by_key.get(k, [])
+            k_vis = vis_by_key.get(k, [])
+            # 单页面自身超长时切片打包
+            if len(k_dom) + len(k_vis) > DUAL_FUSE_BATCH_LIMIT:
+                if cur_dom or cur_vis:
+                    fuse_batches.append((cur_dom, cur_vis))
+                    cur_dom, cur_vis = [], []
+                half = max(1, DUAL_FUSE_BATCH_LIMIT // 2)
+                max_steps = max(
+                    (len(k_dom) + half - 1) // half,
+                    (len(k_vis) + half - 1) // half,
+                    1
+                )
+                for s_idx in range(max_steps):
+                    d_slice = k_dom[s_idx * half:(s_idx + 1) * half]
+                    v_slice = k_vis[s_idx * half:(s_idx + 1) * half]
+                    if d_slice or v_slice:
+                        fuse_batches.append((d_slice, v_slice))
+                continue
+
+            if (cur_dom or cur_vis) and (len(cur_dom) + len(cur_vis) + len(k_dom) + len(k_vis) > DUAL_FUSE_BATCH_LIMIT):
+                fuse_batches.append((cur_dom, cur_vis))
+                cur_dom, cur_vis = [], []
+            cur_dom.extend(k_dom)
+            cur_vis.extend(k_vis)
+        if cur_dom or cur_vis:
+            fuse_batches.append((cur_dom, cur_vis))
+
+        effective_sem = sem or asyncio.Semaphore(DUAL_EXTRACT_CONCURRENCY)
+        num_batches = len(fuse_batches)
+        batch_outputs: List[List[Dict[str, Any]]] = [[] for _ in range(num_batches)]
+
+        async def _run_fuse_batch(idx: int, b_dom: List[Any], b_vis: List[Any]):
+            _raise_if_terminated(prototype_id)
+            async with effective_sem:
+                _raise_if_terminated(prototype_id)
+                res = await self._dual_fuse_single_batch(
+                    aim_service, fusion_config, b_dom, b_vis, dom_len,
+                    batch_label=f'{idx + 1}/{num_batches}', prototype_id=prototype_id
+                )
+                batch_outputs[idx] = res
+
+        await asyncio.gather(*[
+            _run_fuse_batch(i, b_d, b_v)
+            for i, (b_d, b_v) in enumerate(fuse_batches)
+        ])
+
+        merged: List[Dict[str, Any]] = []
+        for sub in batch_outputs:
+            merged.extend(sub)
+        return merged
+
 
 # ---------- 模块级常量与工具（双路融合用） ----------
+DUAL_EXTRACT_CONCURRENCY = 5
+DUAL_FUSE_BATCH_LIMIT = 100
+
+
+def _dedup_state_vision_text(base_text: str, state_text: str) -> str:
+    """剔除子状态 OCR 文本中已在当前页面主图/前序状态出现过的完全相同行，仅保留增量行。"""
+    if not state_text:
+        return ''
+    if not base_text:
+        return state_text.strip()
+    seen_lines = {ln.strip() for ln in base_text.splitlines() if ln.strip()}
+    kept = []
+    for ln in state_text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s not in seen_lines:
+            kept.append(ln)
+            seen_lines.add(s)
+    return '\n'.join(kept).strip()
+
+
 DUAL_EXTRACT_PROMPT = (
     "你是资深需求分析师。请根据提供的页面内容，提取其中的功能需求点。"
     "输出 JSON 数组，每条包含：source_pages(证据页面名称数组)、module(所属模块)、feature(功能点)、"
