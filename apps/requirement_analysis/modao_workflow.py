@@ -5343,8 +5343,70 @@ class ModaoWorkflow:
 
         # 3.4 用例生成（按模块批量，模块内再按 CASE_BATCH_SIZE 拆批，避免 max_tokens 截断残缺）
         CASE_BATCH_SIZE = 12  # 单批测试点上限（线上实测单模块 p95=30，12 为安全余量与调用次数的甜点）
+        # 输出预算取 writer 模型配置（deepseek-flash 为 16384）。此前硬编码 16000，
+        # 白丢 384 token 余量，且配置调整后代码不跟随。
+        writer_maxtok = int(getattr(self.writer_config, 'max_tokens', 0) or 0) or 16384
         module_testcases = []
         case_failures = []      # [(模块名, 失败原因)]：用于「0 条用例」时给出可读原因
+
+        def _parse_cases(out_text):
+            """把 LLM 输出解析成用例列表（兼容 {testcases:[]} / {testcase:{}} / 裸数组）。"""
+            case_yaml = _parse_yaml(_extract_block(out_text, 'yaml')) or {}
+            cases = []
+            if isinstance(case_yaml, dict):
+                cases = case_yaml.get('testcases') or []
+                if not cases and 'testcase' in case_yaml:
+                    cases = [case_yaml['testcase']]
+            elif isinstance(case_yaml, list):
+                cases = case_yaml
+            # 过滤掉空字典（LLM 偶发返回的空占位）
+            return [c for c in cases if isinstance(c, dict) and c]
+
+        def _gen_cases(batch_tps, mod_name, mod, mod_ctx, confirmed_ctx, label, kb_chars, depth=0):
+            """生成一批测试点的用例；一条都没解析出来且本批还有多条时，拆半重试。
+
+            2026-12-01：writer(deepseek-flash) 是推理模型，思考与正文共用 max_tokens，
+            偶发「思考吃满→content 为空」（实测 out_tok=16000、r_len=0）。
+            旧行为只记 warning 后按 0 条继续，导致整块画布被判「用例生成为空（0 条）」。
+            现在拆半重试（最多 3 层，单批最少 1 条），只有单条仍失败才向上抛。
+            """
+            case_prompt = (render_prompt(P3_CASE_GEN,
+                                         test_point_yaml=json.dumps(batch_tps, ensure_ascii=False),
+                                         module_context=mod_ctx)
+                           + "\n\n### 附加指令\n请为上面列出的【每一条】最终测试点生成一条结构化测试用例，"
+                             "以 YAML 列表返回，列表项为 `testcase:` 字典（字段同 p3 输出规范）。"
+                             "每条用例必须额外携带 `testpoint` 字段，值为该用例来源测试点的 title（原样照抄，便于追溯）。"
+                           + self._kb_suffix(
+                               query_hint=self._kb_hint(mod_name, mod.get('features')),
+                               max_chars=kb_chars))
+            if confirmed_ctx:
+                case_prompt += (
+                    "\n\n### 已确认的待确认问题答案与风险处置结论（人工已确认，请务必作为用例设计依据）\n"
+                    + confirmed_ctx)
+            meta = self._llm(self.writer_config, case_prompt, max_tokens=writer_maxtok, temperature=0,
+                             return_meta=True, label=f'模块[{mod_name}] P3 {label}')
+            case_out = meta.get('content', '') if isinstance(meta, dict) else meta
+            finish_reason = meta.get('finish_reason') if isinstance(meta, dict) else None
+            cases = _parse_cases(case_out)
+            if not cases and len(batch_tps) > 1 and depth < 3:
+                logger.warning('模块[%s] %s 未产出用例(finish_reason=%s, r_len=%d)，拆半重试',
+                               mod_name, label, finish_reason, len(case_out or ''))
+                self._log(f'  ⚠ 模块[{mod_name}] {label} 未产出用例'
+                          f'（finish_reason={finish_reason}，返回 {len(case_out or "")} 字符），'
+                          f'拆半重试：{len(batch_tps)} 条 → 2×{len(batch_tps) // 2} 条')
+                mid = len(batch_tps) // 2
+                return (_gen_cases(batch_tps[:mid], mod_name, mod, mod_ctx, confirmed_ctx,
+                                   label + 'a', KB_FOLLOWUP_MAX_CHARS, depth + 1)
+                        + _gen_cases(batch_tps[mid:], mod_name, mod, mod_ctx, confirmed_ctx,
+                                     label + 'b', KB_FOLLOWUP_MAX_CHARS, depth + 1))
+            if finish_reason == 'length':
+                # 截断但已有部分内容：保留已生成的，同时明确告警
+                logger.warning('模块[%s] %s 用例生成被 max_tokens 截断(finish_reason=length)，本批可能残缺',
+                               mod_name, label)
+                self._log(f'  ⚠ 模块[{mod_name}] {label} 输出被 max_tokens 截断，本批用例可能不完整'
+                          f'（已保留 {len(cases)} 条，请检查该模块用例覆盖）')
+            return cases
+
         for mod_name, final_tps in tps_by_mod.items():
             if not final_tps:
                 continue
@@ -5358,41 +5420,10 @@ class ModaoWorkflow:
             try:
                 for bi, batch_tps in enumerate(batches):
                     self._log(f'  模块[{mod_name}] 正在生成测试用例（第 {bi + 1}/{len(batches)} 批，本批 {len(batch_tps)} 测试点，共 {len(final_tps)}）...')
-                    case_prompt = (render_prompt(P3_CASE_GEN,
-                                                 test_point_yaml=json.dumps(batch_tps, ensure_ascii=False),
-                                                 module_context=mod_ctx)
-                                  + "\n\n### 附加指令\n请为上面列出的【每一条】最终测试点生成一条结构化测试用例，"
-                                    "以 YAML 列表返回，列表项为 `testcase:` 字典（字段同 p3 输出规范）。"
-                                    "每条用例必须额外携带 `testpoint` 字段，值为该用例来源测试点的 title（原样照抄，便于追溯）。"
-                                  + self._kb_suffix(
-                                      query_hint=self._kb_hint(mod_name, mod.get('features')),
-                                      max_chars=KB_SUFFIX_MAX_CHARS if bi == 0 else KB_FOLLOWUP_MAX_CHARS))
-                    if confirmed_ctx:
-                        case_prompt += (
-                            "\n\n### 已确认的待确认问题答案与风险处置结论（人工已确认，请务必作为用例设计依据）\n"
-                            + confirmed_ctx)
-                    meta = self._llm(self.writer_config, case_prompt, max_tokens=16000, temperature=0,
-                                     return_meta=True, label=f'模块[{mod_name}] P3 第{bi + 1}批')
-                    case_out = meta.get('content', '') if isinstance(meta, dict) else meta
-                    finish_reason = meta.get('finish_reason') if isinstance(meta, dict) else None
-                    if finish_reason == 'length':
-                        # max_tokens 用满被截断：本批用例可能残缺，记录告警但不静默丢弃已生成部分
-                        logger.warning(f'模块[{mod_name}] 第{bi + 1}批用例生成被 max_tokens 截断(finish_reason=length)，本批可能残缺')
-                        self._log(f'  ⚠ 模块[{mod_name}] 第{bi + 1}批输出被 max_tokens 截断，本批用例可能不完整（请检查该模块用例覆盖）')
-                    case_yaml = _parse_yaml(_extract_block(case_out, 'yaml')) or {}
-                    # 兼容三种 LLM 输出形态：
-                    #   1) {testcases: [...]}  推荐，列表
-                    #   2) {testcase: {...}}   旧 prompt，单条
-                    #   3) [...]               裸数组
-                    cases = []
-                    if isinstance(case_yaml, dict):
-                        cases = case_yaml.get('testcases') or []
-                        if not cases and 'testcase' in case_yaml:
-                            cases = [case_yaml['testcase']]
-                    elif isinstance(case_yaml, list):
-                        cases = case_yaml
-                    # 过滤掉空字典（LLM 偶发返回的空占位）
-                    cases = [c for c in cases if isinstance(c, dict) and c]
+                    cases = _gen_cases(
+                        batch_tps, mod_name, mod, mod_ctx, confirmed_ctx,
+                        label=f'第{bi + 1}批',
+                        kb_chars=(KB_SUFFIX_MAX_CHARS if bi == 0 else KB_FOLLOWUP_MAX_CHARS))
                     for c in cases:
                         if not c.get('module'):
                             c['module'] = mod_name
