@@ -51,6 +51,13 @@ class _FakePage:
     def save(self, update_fields=None):
         self.saved_fields = list(update_fields or [])
 
+    def delete(self):
+        # 供 delete_pages_for_proto 用：从所属管理器里移除自己
+        mgr = getattr(self, '_manager', None)
+        if mgr is not None and self in mgr._pages:
+            mgr._pages.remove(self)
+        self.deleted = True
+
     def snapshot(self):
         return {k: getattr(self, k) for k in (
             'text', 'annotations', 'screenshot', 'screenshot_segments',
@@ -63,6 +70,9 @@ class _FakeQS:
     def __init__(self, items):
         self._items = list(items)
 
+    def __iter__(self):
+        return iter(self._items)
+
     def first(self):
         return self._items[0] if self._items else None
 
@@ -70,6 +80,8 @@ class _FakeQS:
 class _FakePages:
     def __init__(self, pages):
         self._pages = list(pages)
+        for p in self._pages:
+            p._manager = self
 
     def all(self):
         return self
@@ -456,3 +468,135 @@ class CompareStatusFileTests(SimpleTestCase):
             mw.prune_compare_status('uuid1', keep=2)
             d = os.path.join(tmp, 'modao', 'uuid1', mw.COMPARE_STATUS_DIR)
             self.assertEqual(len([f for f in os.listdir(d) if f.endswith('.json')]), 2)
+
+
+# ---------------------------------------------------------------------------
+# 替换身份键（2026-12-02 修复）：新原型改名/重排页码不能污染 extracted_json
+# ---------------------------------------------------------------------------
+class ApplyReplacementIdentityTests(SimpleTestCase):
+    def _renamed_payload(self):
+        """产品把 P12 改名成「新教程」并重排页码到 P9 —— 库里行仍叫 P12。"""
+        return {
+            'proto_id': 138,
+            'items': [
+                {'page_id': 2, 'page_no': 12, 'page_name': '教程说明',
+                 'changed': True, 'basis': 'screenshot_sha256', 'new_page_no': 9},
+            ],
+            'new_pages': [
+                {'page_no': 9, 'page_name': '新教程', 'item_cid': 'CID-BRAND-NEW',
+                 'text': '新原型内容', 'annotations': [], 'screenshot': 'brand_new.png',
+                 'screenshot_sha256': 'f' * 64},
+            ],
+        }
+
+    def test_entry_identity_keeps_old_page_no_and_name(self):
+        """extracted_json 条目身份必须跟着库里旧行走，不能写成新原型页码/名字。"""
+        proto, _ = _make_proto()
+        mw.apply_replacements_for_proto(proto, self._renamed_payload(), [2])
+        data = json.loads(proto.extracted_json)
+        self.assertEqual(len(data['pages']), 3)
+        keys = [(p['page_no'], p['page_name']) for p in data['pages']]
+        self.assertIn((12, '教程说明'), keys)
+        self.assertNotIn((9, '新教程'), keys)
+        # 内容确实更新了
+        hit = next(p for p in data['pages'] if (p['page_no'], p['page_name']) == (12, '教程说明'))
+        self.assertEqual(hit['text'], '新原型内容')
+        self.assertEqual(hit['screenshot'], 'brand_new.png')
+
+    def test_entry_keeps_old_item_cid_anchor(self):
+        """item_cid 是下次比对的锚点，不能被新页的 cid 静默覆盖（会造成误对齐）。"""
+        proto, _ = _make_proto()
+        mw.apply_replacements_for_proto(proto, self._renamed_payload(), [2])
+        data = json.loads(proto.extracted_json)
+        hit = next(p for p in data['pages'] if p['page_no'] == 12)
+        self.assertEqual(hit['item_cid'], 'CID-P12')
+
+    def test_no_duplicate_entries_after_rename(self):
+        """旧实现整条覆盖会产生同名重复条目，修复后每个身份键只出现一次。"""
+        proto, _ = _make_proto()
+        mw.apply_replacements_for_proto(proto, self._renamed_payload(), [2])
+        data = json.loads(proto.extracted_json)
+        keys = [(p['page_no'], p['page_name']) for p in data['pages']]
+        self.assertEqual(len(keys), len(set(keys)))
+
+
+# ---------------------------------------------------------------------------
+# 删除画布（2026-12-02）：按 id 精确删、同步清洗读取产物、全局产物不动
+# ---------------------------------------------------------------------------
+class DeletePagesTests(SimpleTestCase):
+    def test_purge_uses_page_no_name_not_just_name(self):
+        """P9 / P12 同名，删 P12 时 P9 的条目必须保留。"""
+        data = {
+            'pages': [
+                {'page_no': 9, 'page_name': '教程说明', 'item_cid': 'CID-P9'},
+                {'page_no': 12, 'page_name': '教程说明', 'item_cid': 'CID-P12'},
+                {'page_no': 13, 'page_name': '器械识别页', 'item_cid': 'CID-P13'},
+            ]
+        }
+        kept, purged = mw.purge_pages_from_extracted_json(data, [(12, '教程说明')])
+        self.assertEqual(purged, 1)
+        self.assertEqual([(p['page_no'], p['page_name']) for p in kept],
+                         [(9, '教程说明'), (13, '器械识别页')])
+
+    def test_delete_only_specified_id_among_same_name_pages(self):
+        """只删 id=2 的 P12，同名的 P9(id=1) 与 P13(id=3) 一个字段都不动。"""
+        proto, pages = _make_proto()
+        p9, p12, p13 = pages
+        before_p9, before_p13 = p9.snapshot(), p13.snapshot()
+
+        result = mw.delete_pages_for_proto(proto, [2])
+
+        self.assertEqual(result['deleted'], 1)
+        self.assertEqual(result['page_ids'], [2])
+        self.assertTrue(getattr(p12, 'deleted', False))
+        self.assertFalse(getattr(p9, 'deleted', False))
+        self.assertFalse(getattr(p13, 'deleted', False))
+        self.assertEqual(p9.snapshot(), before_p9)
+        self.assertEqual(p13.snapshot(), before_p13)
+        self.assertIsNone(p9.saved_fields)
+        self.assertIsNone(p13.saved_fields)
+        self.assertEqual(proto.pages.count(), 2)
+
+    def test_delete_purges_extracted_json_entry(self):
+        proto, _ = _make_proto()
+        result = mw.delete_pages_for_proto(proto, [2])
+        data = json.loads(proto.extracted_json)
+        self.assertEqual(result['purged_entries'], 1)
+        self.assertEqual([(p['page_no'], p['page_name']) for p in data['pages']],
+                         [(9, '教程说明'), (13, '器械识别页')])
+        # fused_requirements / urls / 其它 generation_meta 原样保留
+        self.assertEqual(data['fused_requirements'],
+                         [{'source_pages': ['教程说明'], 'requirement': '旧融合需求'}])
+        self.assertEqual(data['generation_meta']['run_at'], '2026-12-02 11:15:49')
+        self.assertTrue(data['urls'])
+
+    def test_delete_never_touches_global_artifacts(self):
+        proto, _ = _make_proto()
+        before = (proto.requirement_summary, proto.clarification_log,
+                  proto.testcases_json, proto.smoke_json,
+                  proto.stage_confirmations, proto.status, proto.current_stage)
+        mw.delete_pages_for_proto(proto, [2, 3])
+        after = (proto.requirement_summary, proto.clarification_log,
+                 proto.testcases_json, proto.smoke_json,
+                 proto.stage_confirmations, proto.status, proto.current_stage)
+        self.assertEqual(after, before)
+        # 只写 extracted_json + work_log，绝不整行 save() 覆盖全局产物
+        self.assertEqual(proto.saved_fields, ['extracted_json', 'work_log'])
+        self.assertIn('同步清理', proto.work_log)
+
+    def test_delete_rejects_empty_or_foreign_ids(self):
+        proto, _ = _make_proto()
+        with self.assertRaises(ValueError):
+            mw.delete_pages_for_proto(proto, [])
+        with self.assertRaises(ValueError):
+            mw.delete_pages_for_proto(proto, [999])
+        with self.assertRaises(ValueError):
+            mw.delete_pages_for_proto(proto, ['not-an-int'])
+
+    def test_delete_multiple_pages_and_labels(self):
+        proto, _ = _make_proto()
+        result = mw.delete_pages_for_proto(proto, [2, 3])
+        self.assertEqual(result['deleted'], 2)
+        self.assertEqual(result['purged_entries'], 2)
+        self.assertEqual(result['labels'], ['P12 教程说明', 'P13 器械识别页'])
+        self.assertEqual(json.loads(proto.extracted_json)['pages'][0]['page_name'], '教程说明')

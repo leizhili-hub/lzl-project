@@ -37,6 +37,7 @@ from .modao_views import (
     modao_page_reset,
     modao_folders, modao_select_by_folder,
     modao_compare_pages, modao_apply_page_replacements,
+    modao_delete_pages,
 )
 
 # 创建DRF路由器
@@ -78,6 +79,7 @@ urlpatterns = [
     path('api/modao/<int:pk>/compare-pages/', modao_compare_pages, name='modao-compare-pages'),
     path('api/modao/<int:pk>/apply-page-replacements/', modao_apply_page_replacements,
          name='modao-apply-page-replacements'),
+    path('api/modao/<int:pk>/delete-pages/', modao_delete_pages, name='modao-delete-pages'),
     path('api/modao/<int:pk>/reset/', modao_reset, name='modao-reset'),
     path('api/modao/<int:pk>/terminate/', modao_terminate, name='modao-terminate'),
     # 轻量运行状态探测（前端提交前先问一次，避免依赖轮询的滞后状态重复提交）

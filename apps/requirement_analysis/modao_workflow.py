@@ -7287,6 +7287,13 @@ def apply_replacements_for_proto(proto, compare_payload, page_ids, mapping=None,
 
     # 精确替换 extracted_json.pages[] 里对应条目（按 (page_no, page_name) 二元组，
     # 同名画布不会互相覆盖）；fused_requirements / urls 原样保留。
+    #
+    # ⚠️ 2026-12-02 修复：这里以前直接 ``cmp_slim_page(np_)`` 整条覆盖，把**新原型**
+    # 的 page_no / page_name 也写了进来。产品给画布改名或重排页码后，
+    # extracted_json 条目就与 ModaoPage 行身份不一致了（实测 #138：P11「安卓-入口」
+    # 的条目被写成 P11「安卓器械识别组件」，P12/P13 被写成 P9/P10 → 同名条目重复、
+    # 后续阶段按名字定位全部错位）。
+    # 正确做法：条目身份沿用**库里旧行**的 (page_no, page_name)，只更新内容字段。
     try:
         data = json.loads(proto.extracted_json or '{}')
     except Exception:  # noqa: BLE001
@@ -7295,7 +7302,15 @@ def apply_replacements_for_proto(proto, compare_payload, page_ids, mapping=None,
     for pid, it, np_ in plan:
         key = (int(it.get('page_no') or 0), str(it.get('page_name') or '').strip())
         idx = next((i for i, e in enumerate(pages_list) if _cmp_page_key(e) == key), None)
+        old_entry = pages_list[idx] if idx is not None else {}
         entry = cmp_slim_page(np_)
+        entry['page_no'], entry['page_name'] = key
+        # item_cid 是下次比对的唯一锚点，沿用旧值（新页缺失或 cid 变了都不静默覆盖，
+        # 避免把另一个画布的 cid 写进来造成误对齐）。
+        if not old_entry.get('item_cid'):
+            entry['item_cid'] = str(np_.get('item_cid') or '')
+        else:
+            entry['item_cid'] = old_entry['item_cid']
         if idx is None:
             pages_list.append(entry)
         else:
@@ -7323,4 +7338,78 @@ def apply_replacements_for_proto(proto, compare_payload, page_ids, mapping=None,
         msg += ' 跳过：' + '；'.join(skipped)
     return {'updated': len(updated), 'page_ids': updated,
             'ocr_count': ocr_count, 'skipped': skipped, 'message': msg}
+
+
+# ============================================================================
+# 删除画布（2026-12-02）
+# ----------------------------------------------------------------------------
+# 场景：产品把某些画布从原型里删掉了，看板上要能按 id 把它们移除，
+# 且**不能**影响其它已结构化/已澄清的画布、也不能清任务级全局产物。
+# 与 page-reset 的区别：page-reset 会清空任务级聚合产物并回退阶段，这里不会。
+# ============================================================================
+def purge_pages_from_extracted_json(data, page_keys):
+    """从 extracted_json 的 pages[] 里按 (page_no, page_name) 精确删除条目。
+
+    同名画布靠 page_no 区分（原型允许多个画布同名，只用名字会误删）。
+    返回 (清洗后的 pages 列表, 被删条目数)。
+    """
+    keys = {(int(no or 0), str(name or '').strip()) for no, name in page_keys}
+    pages_list = data.get('pages') or []
+    kept = [e for e in pages_list if _cmp_page_key(e) not in keys]
+    return kept, len(pages_list) - len(kept)
+
+
+def delete_pages_for_proto(proto, page_ids):
+    """按 id 精确删除画布行，并同步清洗 extracted_json.pages 对应条目。
+
+    - 只删指定的 ModaoPage 行（连同其画布级逐页产物）与 extracted_json 条目；
+    - fused_requirements / urls / 任务级全局产物（requirement_summary /
+      clarification_log / testcases_json / smoke_json / stage_confirmations 等）
+      一律不动 —— 冒烟清单里若仍引用被删画布，由用户自行决定是否重新生成；
+    - 零迁移：不新增模型字段，只写 extracted_json 与 work_log。
+    """
+    try:
+        wanted = [int(x) for x in (page_ids or [])]
+    except (TypeError, ValueError):
+        raise ValueError('page_ids 必须是整数数组')
+    if not wanted:
+        raise ValueError('没有勾选要删除的画布')
+    rows = list(proto.pages.filter(id__in=wanted))
+    if not rows:
+        raise ValueError('勾选的画布不存在或不属于该任务')
+
+    keys = [(int(p.page_no or 0), (p.page_name or '').strip()) for p in rows]
+    labels = [f'P{no} {name or "未命名画布"}' for no, name in keys]
+
+    try:
+        data = json.loads(proto.extracted_json or '{}')
+    except Exception:  # noqa: BLE001
+        data = {}
+    kept, purged = purge_pages_from_extracted_json(data, keys)
+    data['pages'] = kept
+    meta = data.get('generation_meta') or {}
+    meta['last_page_delete_at'] = timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S')
+    meta['last_page_delete_labels'] = labels
+    data['generation_meta'] = meta
+
+    deleted_ids = []
+    for p in rows:
+        deleted_ids.append(p.id)
+        p.delete()
+
+    log_line = (f'[{meta["last_page_delete_at"]}] 按 id 删除 {len(deleted_ids)} 张画布'
+                f'（{"、".join(labels)}）；同步清理 extracted_json.pages {purged} 条；'
+                f'其余画布与任务级全局产物未改动。\n')
+    proto.extracted_json = json.dumps(data, ensure_ascii=False)
+    proto.work_log = (proto.work_log or '') + log_line
+    proto.save(update_fields=['extracted_json', 'work_log'])
+
+    return {
+        'deleted': len(deleted_ids),
+        'page_ids': deleted_ids,
+        'purged_entries': purged,
+        'labels': labels,
+        'detail': (f'已删除 {len(deleted_ids)} 张画布（{"、".join(labels)}），'
+                   f'同步清理读取产物 {purged} 条；其余画布与任务级全局产物未改动。'),
+    }
 

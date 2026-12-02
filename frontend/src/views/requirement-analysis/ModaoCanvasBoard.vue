@@ -18,6 +18,12 @@
           :loading="busy" :disabled="smokeWaiting" :title="smokeScopeHint">
           {{ smokeWaiting ? '⏳ 冒烟生成中…' : ('🚀 生成冒烟测试' + smokeScope.label) }}
         </el-button>
+        <el-button size="small" type="danger" plain @click="deleteSelectedPages"
+          :loading="deletingPages"
+          :disabled="deletingPages || compareBusy || smokeWaiting || !smokeScope.selectedCount"
+          :title="`删除勾选的 ${smokeScope.selectedCount} 张画布（不可逆；文件夹筛选只影响查看，不影响删除范围）`">
+          🗑 删除选中画布{{ smokeScope.label }}
+        </el-button>
         <el-button size="small" @click="loadDetail" :loading="loading">刷新</el-button>
       </div>
     </div>
@@ -502,6 +508,7 @@ export default {
       compareUnreliable: false,
       compareNewCount: 0,
       compareDbCount: 0,
+      deletingPages: false,
     }
   },
   computed: {
@@ -912,11 +919,55 @@ export default {
           type: 'success', duration: 10000, showClose: true,
           message: res.data.message || '替换完成',
         })
+        // 替换后主动清掉图片预览缓存，否则「卡片已换新图、点开详情仍是旧图」
+        this.invalidateShotCache()
         this.loadDetail()
       } catch (e) {
         this.$message.error('替换失败：' + (e.response?.data?.detail || e.message))
       } finally {
         this.compareReplacing = false
+      }
+    },
+    /** 删除产品已从原型移除的画布：按 id 精确删，弹窗二次确认（不可逆） */
+    async deleteSelectedPages() {
+      const chosen = (this.pages || []).filter(p => p.selected)
+      if (!chosen.length) {
+        this.$message.warning('请先勾选要删除的画布')
+        return
+      }
+      const names = chosen.map(p => `P${p.page_no} ${p.page_name || '未命名画布'}`).join('、')
+      try {
+        await this.$confirm(
+          `确认删除以下 ${chosen.length} 张画布？\n${names}\n\n` +
+          `⚠️ 该操作不可逆：画布行、逐页产物（需求摘要/澄清/测试点/用例）以及读取产物中对应条目都会被删除。\n` +
+          `其余画布、任务级全局产物（需求摘要/澄清/用例/冒烟/阶段确认）不受影响。\n` +
+          `文件夹筛选只影响查看，不影响本次删除范围。`,
+          '删除画布（不可逆）',
+          { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消',
+            confirmButtonClass: 'el-button--danger' }
+        )
+      } catch (e) {
+        return
+      }
+      this.deletingPages = true
+      try {
+        const res = await request({
+          url: `${this.base()}/${this.protoId}/delete-pages/`,
+          method: 'post',
+          data: { page_ids: chosen.map(p => p.id) },
+        })
+        this.$message({ type: 'success', duration: 8000, showClose: true,
+          message: res.data.detail || '删除完成' })
+        if (this.focused && chosen.some(p => p.id === this.focused.id)) {
+          this.drawerVisible = false
+          this.focused = null
+        }
+        this.invalidateShotCache()
+        await this.loadDetail()
+      } catch (e) {
+        this.$message.error('删除失败：' + (e.response?.data?.detail || e.message))
+      } finally {
+        this.deletingPages = false
       }
     },
     base() {
@@ -942,12 +993,24 @@ export default {
     },
     shotPreviewList(p) {
       if (!p) return []
-      if (p._previewList) return p._previewList
+      // ⚠️ 缓存必须和「当前截图」绑定（2026-12-02 修复）：
+      // 替换/删除画布后 loadDetail() 用 {...old, ...p} 合并对象，会把旧对象上的
+      // _previewList 一起继承下来（后端数据里没有这个前端私有字段，覆盖不掉），
+      // 结果卡片缩略图（:src 直接读 screenshot）已是新图，点开放大预览仍是旧图。
+      // 用签名校验：screenshot / screenshot_segments 任一变化就立即重算。
+      const sig = (p.screenshot || '') + '|' + (p.screenshot_segments || '')
+      if (p._previewList && p._previewSig === sig) return p._previewList
       // 优先使用分段截图（超长画布被拆成多段）；否则仅主图
       const segs = this.parseArr(p.screenshot_segments)
       const list = segs.length ? segs.map(s => this.shotUrl(s)) : (p.screenshot ? [this.shotUrl(p.screenshot)] : [])
+      p._previewSig = sig
       p._previewList = list
       return list
+    },
+    /** 替换/删除画布后主动清掉所有预览缓存，避免 el-image 放大图停留在旧截图 */
+    invalidateShotCache() {
+      ;(this.pages || []).forEach(p => { p._previewList = null; p._previewSig = '' })
+      if (this.focused) { this.focused._previewList = null; this.focused._previewSig = '' }
     },
     canvasLabel(p) {
       return (p.parent_name ? (p.parent_name + ' / ') : '') + (p.page_name || ('P' + p.page_no))

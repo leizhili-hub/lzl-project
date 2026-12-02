@@ -2838,6 +2838,7 @@ def modao_export_smoke_zentao(request, pk):
 from apps.requirement_analysis.modao_workflow import (  # noqa: E402
     compare_pages_for_proto, apply_replacements_for_proto,
     read_compare_status, write_compare_status, prune_compare_status,
+    delete_pages_for_proto,
 )
 
 
@@ -3009,6 +3010,47 @@ def modao_apply_page_replacements(request, pk):
     except Exception as e:  # noqa: BLE001
         logger.error(f'[画布局部替换] 失败: {e}\n{traceback.format_exc()[:1500]}')
         return Response({'detail': f'替换失败：{e}'},
+                        status=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
+    finally:
+        _release_runs(lock_keys)
+
+
+@api_view(['POST'])
+def modao_delete_pages(request, pk):
+    """按 id 删除画布（产品已从原型删掉的画布），并同步清洗读取产物。
+
+    只删指定画布行 + extracted_json.pages 对应条目；其余画布、
+    任务级全局产物（需求摘要/澄清/用例/冒烟/阶段确认）一律不动。
+    前端必须二次确认，操作不可逆。
+    """
+    proto = get_object_or_404(ModaoPrototype, pk=pk)
+    if not _user_can_access_proto(request.user, proto):
+        return Response({'detail': '无权操作该任务'}, status=http_status.HTTP_403_FORBIDDEN)
+    try:
+        page_ids = [int(x) for x in (request.data.get('page_ids') or [])]
+    except (TypeError, ValueError):
+        return Response({'detail': 'page_ids 必须是整数数组'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    if not page_ids:
+        return Response({'detail': '没有勾选要删除的画布'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    valid_ids = set(proto.pages.filter(id__in=page_ids).values_list('id', flat=True))
+    page_ids = [x for x in page_ids if x in valid_ids]
+    if not page_ids:
+        return Response({'detail': '勾选的画布不属于该任务'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+
+    # 与生成/替换互斥：避免删行时另一个线程正在写同一批画布
+    lock_keys, err = _lock_run_or_409(request, proto, 'delete-pages', page_ids)
+    if err is not None:
+        return err
+    try:
+        return Response(delete_pages_for_proto(proto, page_ids))
+    except ValueError as e:
+        return Response({'detail': str(e)}, status=http_status.HTTP_400_BAD_REQUEST)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f'[删除画布] 失败: {e}\n{traceback.format_exc()[:1500]}')
+        return Response({'detail': f'删除失败：{e}'},
                         status=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
     finally:
         _release_runs(lock_keys)
