@@ -4583,6 +4583,14 @@ class ModaoWorkflow:
                 page_text_hint = self._match_page_text_for_module(mod_name, mod, page_names)
                 # 历史缺陷注入（禅道bug反馈闭环，2026-11-17）：开关/召回为空时返回空串
                 defect_hint = self._defect_hint_for_module(mod_name, mod_features)
+                # 2026-12-02：禅道召回命中真实缺陷时，把「硬约束 9 固定四维度」降级为参考。
+                # 有据可依的召回优先；否则模型会为凑齐四个维度而虚构本模块不存在的场景
+                # （实测：免费功能「纪念日列表」被硬凑出「会员过期后跳转续费页」）。
+                defect_note = (
+                    '\n\n【本模块已注入真实历史缺陷（禅道回测）】'
+                    '请优先覆盖上面列出的真实缺陷场景；硬约束 9 的固定四个维度仅作补充参考，'
+                    '本模块不涉及的维度一律跳过，不得为凑齐维度编造场景。'
+                ) if defect_hint.strip() else ''
                 # 方案3：P2 自动分批。若本模块 fused 条目过多，拆成多批分别生成测试点再合并，
                 # 避免单次 max_tokens=6000 装不下导致 LLM 聚焦主流程、静默丢弃删除/添加等子功能。
                 fused_rel = self._fused_entries_for_module(mod_name, page_names)
@@ -4608,7 +4616,7 @@ class ModaoWorkflow:
                         # 写成 bi == 0 会永远为假 → 首批也只注入 2500 字符精简片段。
                         kb_budget = KB_SUFFIX_MAX_CHARS if bi == 1 else KB_FOLLOWUP_MAX_CHARS
                         batch_prompt = (render_prompt(P2_TESTPOINT_GEN, module_info_yaml=mod_ctx)
-                                        + feature_count_hint + batch_hint + defect_hint
+                                        + feature_count_hint + batch_hint + defect_hint + defect_note
                                         + self._kb_suffix(query_hint=self._kb_hint(mod_name, mod_features),
                                                           max_chars=kb_budget))
                         last_p2_prompt = batch_prompt
@@ -4621,7 +4629,7 @@ class ModaoWorkflow:
                         self._log(f'  模块[{mod_name}] 第{bi}批（{len(batch)}条fused）生成 {len(batch_tps)} 条测试点')
                     self._log(f'  模块[{mod_name}] 分批生成汇总：{len(draft_tps)} 条测试点（{len(fused_rel)}条fused / 每批{batch_size}条）')
                 else:
-                    tp_prompt = render_prompt(P2_TESTPOINT_GEN, module_info_yaml=mod_ctx) + feature_count_hint + page_text_hint + defect_hint + self._kb_suffix(query_hint=self._kb_hint(mod_name, mod_features))
+                    tp_prompt = render_prompt(P2_TESTPOINT_GEN, module_info_yaml=mod_ctx) + feature_count_hint + page_text_hint + defect_hint + defect_note + self._kb_suffix(query_hint=self._kb_hint(mod_name, mod_features))
                     # 预算 6000 → 8000（2026-11-30）：实测 P16 单页首次生成 out=6000 就撞顶
                     # （finish_reason=length），YAML 被截断后解析成 0 条 → 白烧 9005 输入 +
                     # 6000 输出，还要再重试一次。6000 对"9 条需求 + 13 个功能点"已经不够。
@@ -5334,6 +5342,38 @@ class ModaoWorkflow:
             split_yaml = _parse_yaml(_extract_block(self.prototype.module_split, 'yaml')) or {}
             modules = split_yaml.get('modules', []) if isinstance(split_yaml, dict) else []
         mod_map = {m.get('name', ''): m for m in modules if isinstance(m, dict)}
+
+        # 2026-12-02：跳过被 PCI 阻塞的测试点。
+        # P6 判定「需求未定义该场景」时会挂 impact=blocker 的 PCI，P7 据此把对应测试点标成
+        # status=blocked 并**保留在列表里**（供人工确认）。但此前 P3 完全不看 status，会照旧
+        # 为这些**无需求依据**的测试点生成正式用例（实测 TP_AnniversaryList_016：免费功能被
+        # 硬凑出「会员过期后跳转续费页」，P6 已挂 PCI-010 标 blocked，用例却照样生成）。
+        # 这里按 blocked 过滤；人工填完 PCI 结论后重跑即可恢复。
+        blocked_tps = [tp for tp in all_final_tps
+                       if isinstance(tp, dict)
+                       and str(tp.get('status') or '').strip().lower() == 'blocked']
+        if blocked_tps:
+            names = '、'.join(str(tp.get('id') or tp.get('title') or '?')[:40]
+                              for tp in blocked_tps[:6])
+            self._log(f'跳过 {len(blocked_tps)} 条被 PCI 阻塞的测试点'
+                      f'（status=blocked，需求未定义该场景，待确认后重跑）：{names}'
+                      + ('…' if len(blocked_tps) > 6 else ''))
+            all_final_tps = [tp for tp in all_final_tps
+                             if not (isinstance(tp, dict)
+                                     and str(tp.get('status') or '').strip().lower() == 'blocked')]
+            if not all_final_tps:
+                msg = (f'全部 {len(blocked_tps)} 条测试点都被 PCI 阻塞（需求未定义对应场景），'
+                       f'已停止生成用例。请先确认这些 PCI 的结论后重跑。')
+                if page is not None:
+                    page.mark_stage(4, status='failed', error=msg)
+                    page.save(update_fields=['current_stage', 'stage_status', 'error_message'])
+                else:
+                    self.prototype.status = 'failed'
+                    self.prototype.error_message = msg
+                    self.prototype.save(update_fields=['status', 'error_message'])
+                self._log(msg)
+                return {'testcases': 0, 'error': 'all_blocked',
+                        'page_name': getattr(page, 'page_name', None), 'phase': 2}
 
         # 按模块分组测试点（保持原始顺序）
         tps_by_mod = {}
