@@ -2827,3 +2827,190 @@ def modao_export_smoke_zentao(request, pk):
         resp['Content-Disposition'] = f'attachment; filename="{urllib.parse.quote(filename)}"; filename*=UTF-8\'\'{urllib.parse.quote(filename)}'
         return resp
 
+
+# ============================================================================
+# 画布局部比对 / 替换（2026-12-02）
+# ============================================================================
+# 与「重新读取当前任务」的区别：不删库重建、不清任务级全局产物、按 page_id 精确定位。
+# 前端两步：① POST compare-pages 启动轻量比对（零模型调用）→ 轮询 GET 拿差异清单
+#          ② 差异弹窗人工确认 → POST apply-page-replacements 才真正写库。
+# ============================================================================
+from apps.requirement_analysis.modao_workflow import (  # noqa: E402
+    compare_pages_for_proto, apply_replacements_for_proto,
+    read_compare_status, write_compare_status, prune_compare_status,
+)
+
+
+def _compare_cookies(proto, request):
+    """复用 modao_extract 的 cookie 口径：任务级 → 请求体 → 共享 cookies 文件。"""
+    cookies = proto.auth_cookie or request.data.get('cookies', '')
+    if not cookies:
+        shared = os.path.join('media', 'modao_cookies.json')
+        if os.path.exists(shared):
+            try:
+                with open(shared, 'r', encoding='utf-8') as f:
+                    cookies = json.dumps(json.load(f))
+            except Exception:  # noqa: BLE001
+                pass
+    return cookies
+
+
+@api_view(['GET', 'POST'])
+def modao_compare_pages(request, pk):
+    """GET 查比对状态/结果；POST 启动一次轻量比对（异步）。
+
+    比对阶段纯读：不写任何业务表，结果只落 media 卷状态文件；
+    零模型调用（不传视觉/融合配置，extractor 只跑浏览器逐页截图 + DOM 文本）。
+    """
+    proto = get_object_or_404(ModaoPrototype, pk=pk)
+    if not _user_can_access_proto(request.user, proto):
+        return Response({'detail': '无权操作该任务'}, status=http_status.HTTP_403_FORBIDDEN)
+
+    if request.method == 'GET':
+        cid = str(request.query_params.get('compare_id') or '')
+        data = read_compare_status(proto.uuid, cid)
+        if not data or data.get('proto_id') != proto.id:
+            return Response({'detail': '比对结果不存在或已失效，请重新发起比对'},
+                            status=http_status.HTTP_404_NOT_FOUND)
+        return Response({
+            'status': data.get('status'),
+            'progress': data.get('progress') or '',
+            'created_at': data.get('created_at') or '',
+            'items': data.get('items') or [],
+            'warnings': data.get('warnings') or [],
+            'unreliable': bool(data.get('unreliable')),
+            'new_page_count': data.get('new_page_count') or 0,
+            'db_page_count': data.get('db_page_count') or 0,
+            'zero_model_calls': bool(data.get('zero_model_calls')),
+            'error': data.get('error') or '',
+        })
+
+    # ---- POST：启动比对 ----
+    if proto.source_type == 'text':
+        return Response({'detail': '文本来源没有原型画布，无需比对'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    raw_ids = request.data.get('page_ids') or []
+    if isinstance(raw_ids, str):
+        raw_ids = [x for x in raw_ids.replace(',', ' ').split() if x.strip()]
+    try:
+        page_ids = [int(x) for x in raw_ids]
+    except (TypeError, ValueError):
+        return Response({'detail': 'page_ids 必须是整数数组'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    if not page_ids:
+        return Response({'detail': '请先在画布任务看板勾选要比对的画布'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    valid_ids = set(proto.pages.filter(id__in=page_ids).values_list('id', flat=True))
+    page_ids = [x for x in page_ids if x in valid_ids]
+    if not page_ids:
+        return Response({'detail': '勾选的画布不属于该任务'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    # 比对要独占浏览器逐页读取，与正在跑的生成任务互斥（纯读也要避免抢资源/互相干扰）
+    if _running_proto_run(proto.pk) or _running_page_runs(proto.pk):
+        return Response({'detail': '该任务正在生成中，请等运行结束后再比对'},
+                        status=http_status.HTTP_409_CONFLICT)
+
+    try:
+        prune_compare_status(proto.uuid, keep=2)
+        cid = uuid_lib.uuid4().hex[:12]
+        write_compare_status(proto.uuid, cid, {
+            'proto_id': proto.id, 'compare_id': cid, 'status': 'running',
+            'progress': '正在逐页读取当前需求链接（零模型调用，约 3-5 分钟）…',
+            'created_at': timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S'),
+            'items': [], 'new_pages': [], 'warnings': [],
+            'zero_model_calls': True, 'error': '',
+        })
+    except Exception as e:  # noqa: BLE001
+        return Response({'detail': f'无法创建比对任务：{e}'},
+                        status=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    cookies = _compare_cookies(proto, request)
+    headless = bool(request.data.get('headless', True))
+    source_type = proto.source_type
+
+    def job():
+        from django.db import close_old_connections
+        close_old_connections()
+        try:
+            p = ModaoPrototype.objects.get(pk=proto.pk)
+            compare_pages_for_proto(p, page_ids, cid, cookies=cookies,
+                                    headless=headless, source_type=source_type)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f'[画布局部比对] 失败: {e}\n{traceback.format_exc()[:1500]}')
+            try:
+                write_compare_status(proto.uuid, cid, {
+                    'proto_id': proto.id, 'compare_id': cid, 'status': 'failed',
+                    'progress': '比对失败', 'error': str(e),
+                    'created_at': timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S'),
+                    'items': [], 'new_pages': [], 'warnings': [],
+                    'zero_model_calls': True,
+                })
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            close_old_connections()
+
+    threading.Thread(target=job, daemon=True).start()
+    return Response({
+        'compare_id': cid, 'status': 'running',
+        'message': f'已提交比对：正在轻量重读当前需求链接（零模型调用），仅比对勾选的 {len(page_ids)} 张画布。',
+    })
+
+
+@api_view(['POST'])
+def modao_apply_page_replacements(request, pk):
+    """人工确认后执行按 id 局部替换：只写确认且判定有变化的画布行。
+
+    任务级全局产物（requirement_summary / clarification_log / testcases_json /
+    smoke_json / stage_confirmations）一律不动；其余画布行也不动。
+    """
+    proto = get_object_or_404(ModaoPrototype, pk=pk)
+    if not _user_can_access_proto(request.user, proto):
+        return Response({'detail': '无权操作该任务'}, status=http_status.HTTP_403_FORBIDDEN)
+
+    cid = str(request.data.get('compare_id') or '')
+    data = read_compare_status(proto.uuid, cid)
+    if not data or data.get('proto_id') != proto.id:
+        return Response({'detail': '比对结果不存在或已失效（超过 2 小时），请重新比对'},
+                        status=http_status.HTTP_404_NOT_FOUND)
+    if data.get('status') != 'done':
+        return Response({'detail': '比对尚未完成，请稍后再试'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    try:
+        page_ids = [int(x) for x in (request.data.get('page_ids') or [])]
+    except (TypeError, ValueError):
+        return Response({'detail': 'page_ids 必须是整数数组'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    if not page_ids:
+        return Response({'detail': '没有确认要替换的画布'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    valid_ids = set(proto.pages.filter(id__in=page_ids).values_list('id', flat=True))
+    page_ids = [x for x in page_ids if x in valid_ids]
+    if not page_ids:
+        return Response({'detail': '勾选的画布不属于该任务'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    mapping = request.data.get('mapping') or {}
+    if not isinstance(mapping, dict):
+        mapping = {}
+
+    # 与生成阶段互斥：替换会写这 3 行并补 OCR，用画布级锁防止与正在跑的线程互相覆盖
+    lock_keys, err = _lock_run_or_409(request, proto, 'replace-pages', page_ids)
+    if err is not None:
+        return err
+    try:
+        from apps.requirement_analysis.models import AIModelConfig
+        vision_cfg = (AIModelConfig.objects.filter(role='writer_vision_ocr', is_active=True).first()
+                      or AIModelConfig.objects.filter(role='writer_vision', is_active=True).first())
+        result = apply_replacements_for_proto(
+            proto, data, page_ids, mapping=mapping, vision_config=vision_cfg)
+        return Response(result)
+    except ValueError as e:
+        return Response({'detail': str(e)}, status=http_status.HTTP_400_BAD_REQUEST)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f'[画布局部替换] 失败: {e}\n{traceback.format_exc()[:1500]}')
+        return Response({'detail': f'替换失败：{e}'},
+                        status=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
+    finally:
+        _release_runs(lock_keys)
+
+

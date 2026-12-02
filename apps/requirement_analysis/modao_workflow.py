@@ -6841,3 +6841,486 @@ class ModaoWorkflow:
             self.prototype.clarification_log = (self.prototype.clarification_log or '') + '\n\n' + reject_email
         self.prototype.current_stage = 4
         self.prototype.save()
+
+
+# ============================================================================
+# 画布局部比对 / 替换（2026-12-02，零迁移）
+# ============================================================================
+# 背景：产品只改了原型里少数几张画布，其余画布已完成结构化/澄清/用例设计。
+#   · 「重新读取当前任务」= 全量模式，run_extract 会 pages.all().delete() 重建，
+#     勾选状态、current_stage、page_summary/澄清/用例/全局冒烟全部丢失 → 绝对不能点。
+#   · 单画布重读按 page_name 定位，同名画布（P9/P12「教程说明」、P10/P13
+#     「器械识别页」）会串改；前端「回退到读取」还会调 page-reset 清空任务级全局产物。
+# 本能力严格分离「纯读」与「写库」两步：
+#   ① compare_pages_for_proto()：用独立 run_id（独立 shot_dir + 独立
+#      _checkpoint.json）轻量重读当前链接（关视觉/双路融合 ⇒ 零模型调用），按
+#      item_cid 优先对齐旧页，以 screenshot_sha256 为主判据给出「有无变化」清单，
+#      结果只写 media 卷状态文件，**一行数据库都不写**。独立 run_id 顺带天然绕开
+#      「同链接 done_cids 全部命中 → 直接返回旧缓存页、比对永远显示没变化」的坑。
+#   ② apply_replacements_for_proto()：用户在差异弹窗确认后，按 **page_id** 精确
+#      替换，只写确认且判定有变化的行；任务级全局产物（requirement_summary /
+#      clarification_log / testcases_json / smoke_json / stage_confirmations）一律不动。
+# 复用现有字段，不新增模型字段 ⇒ 无需迁移文件、无需改 docker_start.py DDL。
+# ============================================================================
+
+COMPARE_STATUS_DIR = '_compare'
+COMPARE_STATUS_TTL = 7200  # 比对结果 2 小时后失效，避免用户拿旧快照替换
+
+# 写 extracted_json.pages[] / 状态文件 new_pages 时保留的字段白名单，
+# 与 run_extract / _merge_extracted_json 的落库口径保持一致。
+_CMP_PAGE_FIELDS = (
+    'page_no', 'page_name', 'item_cid', 'text', 'dom_text', 'layer_text',
+    'vision_text', 'dom_text_len', 'vision_attempted', 'vision_success',
+    'annotations', 'screenshot', 'screenshot_segments', 'visual_summary',
+    'visual_artifacts', 'screenshot_sha256', 'duplicate_of_page',
+    'prd_module', 'generic_document', 'extraction_warnings',
+    'folder', 'parent_name',
+)
+
+
+def compare_status_path(proto_uuid, compare_id):
+    """比对状态文件路径（media 卷，非数据库 → 零迁移）。"""
+    return os.path.join(MEDIA_ROOT, 'modao', str(proto_uuid),
+                        COMPARE_STATUS_DIR, f'{compare_id}.json')
+
+
+def _cmp_safe_id(compare_id):
+    """compare_id 只允许 12-32 位小写 hex，防路径穿越。"""
+    return bool(re.fullmatch(r'[0-9a-f]{12,32}', str(compare_id or '')))
+
+
+def write_compare_status(proto_uuid, compare_id, payload):
+    """原子写比对状态文件（写 .tmp 再 os.replace，线程间不会读到半截文件）。"""
+    if not _cmp_safe_id(compare_id):
+        raise ValueError('非法的 compare_id')
+    path = compare_status_path(proto_uuid, compare_id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, ensure_ascii=False)
+    os.replace(tmp, path)
+    return path
+
+
+def read_compare_status(proto_uuid, compare_id):
+    """读比对状态；文件不存在 / 损坏 / 超过 TTL 都返回 None。"""
+    if not _cmp_safe_id(compare_id):
+        return None
+    path = compare_status_path(proto_uuid, compare_id)
+    try:
+        if not os.path.exists(path):
+            return None
+        if time.time() - os.path.getmtime(path) > COMPARE_STATUS_TTL:
+            return None
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f'读取比对状态失败: {e}')
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def prune_compare_status(proto_uuid, keep=3):
+    """只保留最近 keep 个比对状态文件，避免 media 卷堆积。"""
+    try:
+        d = os.path.join(MEDIA_ROOT, 'modao', str(proto_uuid), COMPARE_STATUS_DIR)
+        if not os.path.isdir(d):
+            return
+        files = [os.path.join(d, f) for f in os.listdir(d)
+                 if f.endswith('.json') and _cmp_safe_id(f[:-5])]
+        files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        for p in files[keep:]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _cmp_norm_text(value):
+    """文本指纹用：去掉所有空白差异（视觉/OCR 输出换行抖动不算内容变化）。"""
+    if isinstance(value, str):
+        s = value
+    else:
+        try:
+            s = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        except Exception:  # noqa: BLE001
+            s = str(value or '')
+    return re.sub(r'\s+', '', s or '')
+
+
+def _cmp_text_fingerprint(entry):
+    entry = entry or {}
+    parts = [
+        _cmp_norm_text(entry.get('text') or ''),
+        _cmp_norm_text(entry.get('dom_text') or ''),
+        _cmp_norm_text(entry.get('layer_text') or ''),
+        _cmp_norm_text(entry.get('annotations') or []),
+    ]
+    return hashlib.md5('\n'.join(parts).encode('utf-8')).hexdigest()
+
+
+def _cmp_page_key(entry):
+    return (int((entry or {}).get('page_no') or 0),
+            str((entry or {}).get('page_name') or '').strip())
+
+
+def cmp_match_new_page(old_entry, new_pages):
+    """旧画布条目 → 新读取页的对齐，返回 (new_page|None, matched_by, candidates)。
+
+    优先级：item_cid（墨刀 data-cid，全局唯一，最可靠）→ (page_no, page_name)
+    → 名字唯一。同名且 cid 已变（产品删了重建画布）时返回 ambiguous + 全部候选，
+    交前端人工选映射，**绝不按名字随便挑一张**。
+    """
+    old_cid = str((old_entry or {}).get('item_cid') or '').strip()
+    if old_cid:
+        for np_ in new_pages or []:
+            if str(np_.get('item_cid') or '').strip() == old_cid:
+                return np_, 'item_cid', []
+    key = _cmp_page_key(old_entry)
+    for np_ in new_pages or []:
+        if _cmp_page_key(np_) == key:
+            return np_, 'page_no_name', []
+    name = key[1]
+    cands = [np_ for np_ in (new_pages or [])
+             if str(np_.get('page_name') or '').strip() == name]
+    if len(cands) == 1:
+        return cands[0], 'name_unique', []
+    if len(cands) > 1:
+        return None, 'ambiguous', cands
+    return None, 'not_found', []
+
+
+def cmp_change_info(old_entry, new_page):
+    """判定「有没有变化」。
+
+    主判据 = 截图文件字节 sha256（内容变了图必然变，最可靠）；
+    辅助 = 文本规范化指纹（只展示，不单独作为替换依据 —— 视觉/OCR 文本有模型波动）。
+    任一侧 sha 缺失（历史数据或截图文件不可读时 _mark_duplicate_screenshots 会写
+    'path:' / 'artifacts:' 前缀的伪摘要）则退化为文本指纹，并显式标注 basis。
+    """
+    old_sha = str((old_entry or {}).get('screenshot_sha256') or '')
+    new_sha = str((new_page or {}).get('screenshot_sha256') or '')
+    _real = lambda s: bool(s) and not s.startswith(('path:', 'artifacts:'))
+    shot_changed = (old_sha != new_sha) if (_real(old_sha) and _real(new_sha)) else None
+    text_changed = _cmp_text_fingerprint(old_entry) != _cmp_text_fingerprint(new_page)
+    if shot_changed is None:
+        changed, basis = text_changed, 'text_fallback'
+    else:
+        changed, basis = shot_changed, 'screenshot_sha256'
+    return {
+        'shot_changed': shot_changed,
+        'text_changed': text_changed,
+        'changed': bool(changed),
+        'basis': basis,
+        'old_sha': old_sha[:16],
+        'new_sha': new_sha[:16],
+        'old_text_len': len(str((old_entry or {}).get('text') or '')),
+        'new_text_len': len(str((new_page or {}).get('text') or '')),
+    }
+
+
+def cmp_slim_page(p):
+    return {k: p.get(k) for k in _CMP_PAGE_FIELDS if k in p}
+
+
+def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
+                            headless=True, source_type=None):
+    """轻量比对：重新读取当前链接 → 返回勾选画布的「有无变化」清单。
+
+    **纯读**：不写任何业务表（连 work_log 都不写），结果只落 media 卷状态文件。
+    零模型调用：不传 vision_config / ocr_vision_config / fusion_config，
+    dual_fusion=False，extractor 只跑浏览器逐页截图 + DOM 文本。
+    """
+    from apps.requirement_analysis.modao_extractor import ModaoExtractor
+
+    source_type = source_type or proto.source_type or 'modao'
+    raw_url = proto.url or ''
+    urls = [x.strip() for x in raw_url.replace(',', '\n').split('\n') if x.strip()]
+    urls = list(dict.fromkeys(urls))
+    if not urls:
+        raise ValueError('任务没有可用的需求链接，无法比对')
+
+    # 独立 run_id ⇒ 独立 shot_dir + 独立 _checkpoint.json：
+    # ① 绕开「同 URL 的 done_cids 全命中 → 直接返回缓存旧页」的坑；
+    # ② 新截图落独立目录，不覆盖原任务截图。
+    extractor = ModaoExtractor(run_id=f'{proto.uuid}__cmp_{compare_id}')
+    wf = ModaoWorkflow(proto, None, None, None)
+
+    new_pages, warnings = [], []
+    for u in urls:
+        single = len(urls) > 1
+        data = extractor.extract_sync(
+            url=u, cookies=cookies, headless=headless,
+            enumerate_pages=not single, source_type=source_type,
+            vision_config=None, ocr_vision_config=None,
+            dual_fusion=False, fusion_config=None,
+            prototype_id=proto.id,
+        )
+        for p in (data.get('pages') or []):
+            if single:
+                p['page_name'] = wf._page_label_from_url(u) or p.get('page_name')
+            new_pages.append(p)
+        warnings.extend(data.get('warnings') or [])
+        if data.get('duplicate_blocked'):
+            warnings.append('轻量比对触发「重复截图」告警，截图哈希可能不稳，请人工核对预览图后再替换')
+    for idx, p in enumerate(new_pages, 1):
+        p['page_no'] = idx
+
+    try:
+        old_data = json.loads(proto.extracted_json or '{}')
+    except Exception:  # noqa: BLE001
+        old_data = {}
+    old_pages = old_data.get('pages') or []
+    old_by_key = {}
+    for e in old_pages:
+        old_by_key.setdefault(_cmp_page_key(e), e)
+
+    rows = list(proto.pages.all().order_by('page_no'))
+    if page_ids:
+        wanted = {int(x) for x in page_ids}
+        rows = [r for r in rows if r.id in wanted]
+
+    items = []
+    for row in rows:
+        key = (int(row.page_no or 0), (row.page_name or '').strip())
+        old_entry = old_by_key.get(key)
+        if old_entry is None:
+            same = [e for e in old_pages if _cmp_page_key(e)[1] == key[1]]
+            if len(same) == 1:
+                old_entry = same[0]
+        base = {
+            'page_id': row.id, 'page_no': row.page_no, 'page_name': row.page_name,
+            'old_screenshot': str((old_entry or {}).get('screenshot') or ''),
+            'new_screenshot': '', 'new_page_no': None,
+            'candidates': [], 'reason': '',
+        }
+        if old_entry is None:
+            items.append({**base, 'matched_by': 'no_baseline', 'changed': False,
+                          'shot_changed': None, 'text_changed': False, 'basis': 'none',
+                          'old_sha': '', 'new_sha': '', 'old_text_len': 0, 'new_text_len': 0,
+                          'reason': '库里找不到该画布的旧基线（extracted_json 缺条目），不参与替换'})
+            continue
+        np_, matched_by, cands = cmp_match_new_page(old_entry, new_pages)
+        base['candidates'] = [{
+            'page_no': c.get('page_no'), 'page_name': c.get('page_name'),
+            'item_cid': c.get('item_cid') or '', 'screenshot': c.get('screenshot') or '',
+        } for c in cands]
+        if np_ is None:
+            items.append({**base, 'matched_by': matched_by, 'changed': False,
+                          'shot_changed': None, 'text_changed': False, 'basis': 'none',
+                          'old_sha': str(old_entry.get('screenshot_sha256') or '')[:16],
+                          'new_sha': '', 'old_text_len': len(str(old_entry.get('text') or '')),
+                          'new_text_len': 0,
+                          'reason': ('新链接里有多个同名画布，无法自动判定对应关系，请在下拉框手动选一张'
+                                     if matched_by == 'ambiguous' else '新链接中未找到对应画布，保持原样')})
+            continue
+        info = cmp_change_info(old_entry, np_)
+        base.update({
+            'new_screenshot': str(np_.get('screenshot') or ''),
+            'new_page_no': np_.get('page_no'),
+            'matched_by': matched_by,
+            'reason': ('截图内容已变化' if info['changed'] and info['basis'] == 'screenshot_sha256'
+                       else '文本内容变化（截图哈希缺失，按文本判定）' if info['changed']
+                       else '未检测到变化，无需替换'),
+        })
+        # cid 变了但页码没变时按「页码+名称」对齐是可靠的，但产品可能重排过页面，
+        # 必须在弹窗里显式提醒人工核对新旧截图，避免静默错配。
+        _old_cid = str(old_entry.get('item_cid') or '').strip()
+        _new_cid = str(np_.get('item_cid') or '').strip()
+        if matched_by == 'page_no_name' and _old_cid and _new_cid and _old_cid != _new_cid:
+            base['reason'] += '；⚠️ 画布ID已变化，按「页码+名称」对齐，请核对新旧截图'
+        items.append({**base, **info})
+
+    # —— 读取可靠性护栏 ——
+    # 真实场景：链接需要登录/cookie 时，墨刀 SPA 可能不渲染（body 0 字），
+    # 此时截到的可能是空白页，与旧截图必然「不同」→ 差异判定是假阳性。
+    # 把这类情况显式暴露给前端：强提示 + 不自动勾选，交由用户看图后手动确认。
+    db_page_count = proto.pages.count()
+    if len(new_pages) < db_page_count:
+        warnings.append(
+            f'本次轻量读取到 {len(new_pages)} 页，少于库中已记录的 {db_page_count} 页；'
+            f'可能有画布被删除、链接需要登录/cookie，或页面树未完全展开，请核对后再替换')
+    _bad_keys = ('SPA 未正常渲染', '重复截图', '链接已失效',
+                 '少于库中已记录', '可能需登录')
+    unreliable = any(any(k in str(w) for k in _bad_keys) for w in warnings)
+
+    payload = {
+        'proto_id': proto.id,
+        'compare_id': compare_id,
+        'url': raw_url,
+        'status': 'done',
+        'created_at': timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S'),
+        'progress': '比对完成',
+        'items': items,
+        'new_pages': [cmp_slim_page(p) for p in new_pages],
+        'warnings': warnings[:20],
+        'unreliable': unreliable,
+        'new_page_count': len(new_pages),
+        'db_page_count': db_page_count,
+        'zero_model_calls': True,
+        'error': '',
+    }
+    # fused_requirements.source_pages 只有名字、没有 page_no，无法区分同名画布；
+    # 这里不自动改 fused（会动到其他画布），只显式提示人工留意。
+    if any(i['matched_by'] == 'name_unique' for i in items):
+        payload['warnings'].append(
+            '部分画布按「名字唯一」对齐；fused_requirements.source_pages 只有名字，'
+            '重跑结构化时同名画布仍可能串，请留意')
+    write_compare_status(proto.uuid, compare_id, payload)
+    return payload
+
+
+def apply_replacements_for_proto(proto, compare_payload, page_ids, mapping=None,
+                                 vision_config=None):
+    """按 page_id 局部替换用户确认的画布；任务级全局产物一律不动。
+
+    只处理「比对结果中判定有变化」且用户勾选的行；无变化 / 未定位到新页的一律跳过。
+    """
+    items = {int(it.get('page_id')): it for it in (compare_payload.get('items') or [])}
+    new_pages = compare_payload.get('new_pages') or []
+    by_no = {int(p.get('page_no') or 0): p for p in new_pages}
+    mapping = mapping or {}
+    wanted = [int(x) for x in (page_ids or [])]
+    if not wanted:
+        raise ValueError('没有勾选要替换的画布')
+
+    plan, skipped = [], []
+    for pid in wanted:
+        it = items.get(pid)
+        if not it:
+            skipped.append(f'画布 #{pid} 不在本次比对结果里')
+            continue
+        if not it.get('changed'):
+            skipped.append(f'P{it.get("page_no")} {it.get("page_name")} 未检测到变化，已跳过')
+            continue
+        chosen = mapping.get(str(pid)) or mapping.get(pid) or it.get('new_page_no')
+        try:
+            chosen_no = int(chosen)
+        except (TypeError, ValueError):
+            chosen_no = 0
+        np_ = by_no.get(chosen_no)
+        if not np_:
+            skipped.append(f'P{it.get("page_no")} {it.get("page_name")} 未定位到新画布，请重新比对')
+            continue
+        plan.append((pid, it, np_))
+    if not plan:
+        raise ValueError('；'.join(skipped) or '没有可替换的画布')
+
+    # 唯一可能产生模型调用的地方：只给「判定有变化」的目标页补视觉 OCR（并发 3），
+    # 保证后续结构化的输入质量。比对阶段为零模型调用；补 OCR 失败不阻断替换。
+    ocr_count = 0
+    if vision_config:
+        try:
+            from apps.requirement_analysis.modao_extractor import ModaoExtractor
+            ex = ModaoExtractor(run_id=f'{proto.uuid}__cmp_ocr')
+            jobs = []
+            for _pid, _it, np_ in plan:
+                rel = str(np_.get('screenshot') or '')
+                abs_p = os.path.join(MEDIA_ROOT, rel) if rel else ''
+                if abs_p and os.path.exists(abs_p):
+                    jobs.append((np_, abs_p))
+            if jobs:
+                async def _all():
+                    sem = asyncio.Semaphore(3)
+
+                    async def _one(path):
+                        async with sem:
+                            try:
+                                return await ex._ocr_screenshot(vision_config, path)
+                            except Exception as e:  # noqa: BLE001
+                                logger.warning(f'[比对替换] 补 OCR 失败: {e}')
+                                return {}
+                    return await asyncio.gather(*[_one(p) for _n, p in jobs])
+
+                try:
+                    results = asyncio.run(_all())
+                except RuntimeError:
+                    loop = asyncio.new_event_loop()
+                    try:
+                        results = loop.run_until_complete(_all())
+                    finally:
+                        loop.close()
+                for (np_, _p), res in zip(jobs, results or []):
+                    if isinstance(res, dict) and res.get('ocr_text'):
+                        np_['vision_text'] = res.get('ocr_text') or ''
+                        np_['visual_summary'] = res.get('visual_summary') or ''
+                        np_['visual_artifacts'] = res.get('visual_artifacts') or []
+                        np_['vision_attempted'] = True
+                        np_['vision_success'] = True
+                        ocr_count += 1
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f'[比对替换] 补 OCR 整体失败（不阻断替换）: {e}')
+
+    now = timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S')
+    updated = []
+    for pid, it, np_ in plan:
+        page = proto.pages.filter(id=pid).first()
+        if not page:
+            continue
+        page.text = str(np_.get('text') or '')
+        page.annotations = json.dumps(np_.get('annotations') or [], ensure_ascii=False)
+        page.screenshot = str(np_.get('screenshot') or '')
+        page.screenshot_segments = json.dumps(np_.get('screenshot_segments') or [], ensure_ascii=False)
+        # 只把「已结构化」标记归零：run_struct 的增量跳过条件是 page_summary 存在
+        # 且 current_stage>=1，归零后这 3 张会重新结构化，其余画布照旧跳过，
+        # 全局摘要仍合并全部画布。
+        # ⚠️ 绝不写 stage_status='needs_rerun'：_selected_page_names() 会把后续
+        # 阶段聚合范围错误收敛成「只有这几张」，全局摘要会少掉其余画布。
+        page.current_stage = 0
+        page.stage_status = 'done'
+        page.rerun_stages = '[]'
+        page.error_message = ''
+        page.recognition_note = ''
+        page.work_log = (page.work_log or '') + (
+            f'[{now}] 已按新原型替换本画布内容（比对依据 {it.get("basis")}），'
+            f'旧结构化/澄清/用例产物保留但已过期，请重跑结构化及后续步骤\n')
+        # 画布级产物（page_summary / page_clarification / 测试点 / 用例）保留：
+        # 澄清结论可能是人工填的，自动清空会丢用户成果；由用户重跑时覆盖。
+        page.save(update_fields=[
+            'text', 'annotations', 'screenshot', 'screenshot_segments',
+            'current_stage', 'stage_status', 'rerun_stages', 'error_message',
+            'recognition_note', 'work_log',
+        ])
+        updated.append(pid)
+
+    # 精确替换 extracted_json.pages[] 里对应条目（按 (page_no, page_name) 二元组，
+    # 同名画布不会互相覆盖）；fused_requirements / urls 原样保留。
+    try:
+        data = json.loads(proto.extracted_json or '{}')
+    except Exception:  # noqa: BLE001
+        data = {}
+    pages_list = data.get('pages') or []
+    for pid, it, np_ in plan:
+        key = (int(it.get('page_no') or 0), str(it.get('page_name') or '').strip())
+        idx = next((i for i, e in enumerate(pages_list) if _cmp_page_key(e) == key), None)
+        entry = cmp_slim_page(np_)
+        if idx is None:
+            pages_list.append(entry)
+        else:
+            pages_list[idx] = entry
+    data['pages'] = pages_list
+    meta = data.get('generation_meta') or {}
+    meta['last_compare_replace_at'] = now
+    meta['last_compare_replace_pages'] = [
+        f'P{it.get("page_no")} {it.get("page_name")}' for _p, it, _n in plan]
+    data['generation_meta'] = meta
+
+    log_line = (f'[{now}] 画布局部替换完成：已替换 {len(updated)} 张画布'
+                f'（{"、".join(meta["last_compare_replace_pages"])}）；'
+                f'补 OCR {ocr_count} 次；其余画布与任务级全局产物未改动。'
+                f'请重跑这些画布的结构化及后续步骤。\n')
+    proto.extracted_json = json.dumps(data, ensure_ascii=False)
+    proto.work_log = (proto.work_log or '') + log_line
+    # ⚠️ 只更新这两个字段：status / current_stage / requirement_summary /
+    # clarification_log / testcases_json / smoke_json / stage_confirmations 一律不动。
+    proto.save(update_fields=['extracted_json', 'work_log'])
+
+    msg = (f'已替换 {len(updated)} 张画布，补 OCR {ocr_count} 次；'
+           f'其余画布与任务级全局产物未改动。请重跑这些画布的结构化及后续步骤。')
+    if skipped:
+        msg += ' 跳过：' + '；'.join(skipped)
+    return {'updated': len(updated), 'page_ids': updated,
+            'ocr_count': ocr_count, 'skipped': skipped, 'message': msg}
+

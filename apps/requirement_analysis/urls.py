@@ -36,6 +36,7 @@ from .modao_views import (
     modao_export_xmind, modao_import_xmind, modao_export_smoke_zentao,
     modao_page_reset,
     modao_folders, modao_select_by_folder,
+    modao_compare_pages, modao_apply_page_replacements,
 )
 
 # 创建DRF路由器
@@ -73,6 +74,10 @@ urlpatterns = [
     path('api/modao/create/', modao_create, name='modao-create'),
     path('api/modao/list/', modao_list, name='modao-list'),
     path('api/modao/<int:pk>/extract/', modao_extract, name='modao-extract'),
+    # 画布局部比对 / 替换：先比对（纯读、零模型调用）→ 差异弹窗人工确认 → 才按 id 替换
+    path('api/modao/<int:pk>/compare-pages/', modao_compare_pages, name='modao-compare-pages'),
+    path('api/modao/<int:pk>/apply-page-replacements/', modao_apply_page_replacements,
+         name='modao-apply-page-replacements'),
     path('api/modao/<int:pk>/reset/', modao_reset, name='modao-reset'),
     path('api/modao/<int:pk>/terminate/', modao_terminate, name='modao-terminate'),
     # 轻量运行状态探测（前端提交前先问一次，避免依赖轮询的滞后状态重复提交）

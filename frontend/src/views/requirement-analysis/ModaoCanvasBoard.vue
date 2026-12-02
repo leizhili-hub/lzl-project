@@ -9,6 +9,11 @@
         <span v-if="proto" class="proto-title">{{ proto.title || ('原型 #' + protoId) }}</span>
         <el-button size="small" type="primary" plain @click="goToPipeline">📊 主流水线</el-button>
         <el-button size="small" type="success" plain @click="goToCaseMerge">🧪 用例集合</el-button>
+        <el-button size="small" type="info" plain @click="startCompare"
+          :loading="compareBusy" :disabled="compareBusy || smokeWaiting || !smokeScope.selectedCount"
+          :title="compareHint">
+          {{ compareBusy ? '⏳ 比对中…' : ('🔄 比对替换选中画布' + smokeScope.label) }}
+        </el-button>
         <el-button size="small" type="warning" @click="runTaskSmokeDirect"
           :loading="busy" :disabled="smokeWaiting" :title="smokeScopeHint">
           {{ smokeWaiting ? '⏳ 冒烟生成中…' : ('🚀 生成冒烟测试' + smokeScope.label) }}
@@ -343,6 +348,93 @@
         <el-button size="small" type="primary" :loading="savingSmoke" @click="saveSmokeEdit">保存</el-button>
       </template>
     </el-dialog>
+
+    <!-- 画布局部比对：差异弹窗人工确认后才允许替换（不写库的一步在后端） -->
+    <el-dialog v-model="compareDialogVisible" title="🔄 比对结果 · 确认要替换的画布"
+      width="1080px" top="6vh" :close-on-click-modal="false">
+      <el-alert type="info" :closable="false" show-icon style="margin-bottom: 10px"
+        title="比对基于当前需求链接重新读取（零模型调用），仅分析勾选的画布；确认后才会写库"
+        :description="`共比对 ${compareItems.length} 张画布，其中 ${compareChangedCount} 张检测到变化；本次读取到 ${compareNewCount} 页 / 库中 ${compareDbCount} 页。只替换下方勾选且判定有变化的画布；其余画布、任务级全局产物（需求摘要/澄清/用例/冒烟）均不动。替换后请重跑这些画布的结构化及后续步骤。`" />
+      <el-alert v-if="compareUnreliable" type="error" :closable="false" show-icon
+        style="margin-bottom: 10px" title="本次读取可能不完整，差异判定仅供参考"
+        description="检测到原型 SPA 渲染异常 / 读取页数少于库中记录 / 重复截图告警：新截图可能不是真实画布内容，「有变化」可能是假阳性。因此下方默认不勾选任何画布，请逐张核对新旧截图预览，确认无误后再手动勾选替换；必要时先配置任务级 Cookie 再重新比对。" />
+      <el-alert v-if="compareWarnings.length" type="warning" :closable="false" show-icon
+        style="margin-bottom: 10px" title="比对提示">
+        <template #default>
+          <div v-for="(w, i) in compareWarnings" :key="i" style="line-height: 1.6">· {{ w }}</div>
+        </template>
+      </el-alert>
+      <el-table :data="compareItems" size="small" border max-height="440">
+        <el-table-column width="50" align="center">
+          <template #default="{ row }">
+            <el-checkbox v-model="row._checked"
+              :disabled="!row.changed || (row.matched_by === 'ambiguous' && !row._chosen)" />
+          </template>
+        </el-table-column>
+        <el-table-column label="画布" width="170">
+          <template #default="{ row }">
+            <div style="font-weight: 600">P{{ row.page_no }} {{ row.page_name || '未命名' }}</div>
+            <div style="font-size: 11px; color: #909399; margin-top: 3px">对齐：{{ matchedLabel(row.matched_by) }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="判定" width="130">
+          <template #default="{ row }">
+            <el-tag v-if="row.changed" type="danger" size="small" effect="dark">有变化</el-tag>
+            <el-tag v-else type="info" size="small">无变化</el-tag>
+            <div style="font-size: 11px; color: #909399; margin-top: 4px">
+              截图{{ row.shot_changed === true ? '变' : row.shot_changed === false ? '未变' : '未知' }} ·
+              文本{{ row.text_changed ? '变' : '未变' }}
+            </div>
+            <div style="font-size: 11px; color: #909399">依据 {{ basisLabel(row.basis) }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="旧图 / 新图" width="240">
+          <template #default="{ row }">
+            <div style="display: flex; gap: 8px; align-items: flex-start">
+              <div style="flex: 1; text-align: center">
+                <div style="font-size: 11px; color: #909399">旧</div>
+                <el-image v-if="row.old_screenshot" :src="shotUrl(row.old_screenshot)"
+                  :preview-src-list="[shotUrl(row.old_screenshot)]" fit="contain"
+                  style="width: 100%; height: 88px; border: 1px solid #EBEEF5; border-radius: 4px" />
+                <span v-else style="font-size: 11px; color: #C0C4CC">无截图</span>
+              </div>
+              <div style="flex: 1; text-align: center">
+                <div style="font-size: 11px; color: #909399">新</div>
+                <el-image v-if="row.new_screenshot" :src="shotUrl(row.new_screenshot)"
+                  :preview-src-list="[shotUrl(row.new_screenshot)]" fit="contain"
+                  style="width: 100%; height: 88px; border: 1px solid #EBEEF5; border-radius: 4px" />
+                <span v-else style="font-size: 11px; color: #C0C4CC">无截图</span>
+              </div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="说明 / 手动映射" min-width="220">
+          <template #default="{ row }">
+            <div style="font-size: 12px; line-height: 1.5">{{ row.reason }}</div>
+            <div v-if="row.matched_by === 'ambiguous'" style="margin-top: 6px">
+              <el-select v-model="row._chosen" size="small" placeholder="选择对应的新画布" style="width: 100%">
+                <el-option v-for="c in row.candidates" :key="c.page_no"
+                  :label="`P${c.page_no} ${c.page_name}`" :value="c.page_no" />
+              </el-select>
+            </div>
+            <div v-if="row.old_text_len || row.new_text_len"
+              style="font-size: 11px; color: #909399; margin-top: 4px">
+              文本长度 {{ row.old_text_len }} → {{ row.new_text_len }}
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <span style="float: left; font-size: 12px; color: #909399; line-height: 32px">
+          已选 <b style="color: #409EFF">{{ compareCheckedCount }}</b> 张待替换
+        </span>
+        <el-button size="small" @click="compareDialogVisible = false">取消</el-button>
+        <el-button size="small" type="danger" :loading="compareReplacing"
+          :disabled="!compareCheckedCount" @click="confirmCompareReplace">
+          替换选中的 {{ compareCheckedCount }} 张画布
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -397,6 +489,19 @@ export default {
       runningPages: [],
       // 任务级（全量/选中联合）运行中：此时单画布提交会被后端 409 拒绝（全量已覆盖该画布）
       protoRunning: null,
+      // 画布局部比对 / 替换：比对是纯读（后端异步），差异弹窗人工确认后才写库
+      compareBusy: false,
+      compareId: '',
+      compareDialogVisible: false,
+      compareItems: [],
+      compareWarnings: [],
+      compareReplacing: false,
+      compareTimer: null,
+      _compareStartAt: 0,
+      // 读取可靠性：链接需登录/cookie 时 SPA 可能不渲染，截图差异是假阳性
+      compareUnreliable: false,
+      compareNewCount: 0,
+      compareDbCount: 0,
     }
   },
   computed: {
@@ -630,6 +735,18 @@ export default {
       const pageBusy = Array.isArray(this.pages) && this.pages.some(p => p && p.stage_status === 'extracting')
       return protoBusy || pageBusy
     },
+    compareHint() {
+      const s = this.smokeScope
+      if (!s.total) return '尚未读取到画布，请先刷新'
+      if (!s.selectedCount) return '请先在「画布任务看板」勾选要比对的画布'
+      return `将用当前需求链接重新读取并比对勾选的 ${s.selectedCount} 张画布（零模型调用、不写库），确认差异后才替换`
+    },
+    compareChangedCount() {
+      return (this.compareItems || []).filter(x => x.changed).length
+    },
+    compareCheckedCount() {
+      return (this.compareItems || []).filter(x => x._checked).length
+    },
   },
   watch: {
     // 切到「用例集合」tab 时才需要逐页用例产物（allCases/allSmoke 会遍历
@@ -647,6 +764,11 @@ export default {
   },
   beforeDestroy() {
     this.stopPoll()
+    // 离开页面时停掉比对轮询，避免组件已销毁还在发请求
+    if (this.compareTimer) {
+      clearTimeout(this.compareTimer)
+      this.compareTimer = null
+    }
     // 防抖没到点就离开页面时，必须补一次写回，否则最后一次勾选会丢
     if (this._selTimer) {
       clearTimeout(this._selTimer)
@@ -655,6 +777,148 @@ export default {
     }
   },
   methods: {
+    // ---------- 画布局部比对 / 替换 ----------
+    matchedLabel(v) {
+      return ({
+        item_cid: '画布唯一ID', page_no_name: '页码+名称', name_unique: '名称唯一',
+        ambiguous: '同名需手选', not_found: '未找到', no_baseline: '缺旧基线',
+      })[v] || v || '-'
+    },
+    basisLabel(v) {
+      return ({
+        screenshot_sha256: '截图哈希', text_fallback: '文本指纹(截图哈希缺失)', none: '不适用',
+      })[v] || v || '-'
+    },
+    async startCompare() {
+      const s = this.smokeScope
+      if (!s.selectedCount) {
+        this.$message.warning('请先在「画布任务看板」勾选要比对的画布')
+        return
+      }
+      try {
+        await this.$confirm(
+          `将用当前需求链接重新读取原型（零模型调用、不写库），比对勾选的 ${s.selectedCount} 张画布有无变化。\n\n` +
+          `读取会逐页扫描整个链接（约 3-5 分钟），但只分析这 ${s.selectedCount} 张；比对完成后会弹出差异清单，由你确认后才替换。`,
+          '比对选中画布', { type: 'info', confirmButtonText: '开始比对', cancelButtonText: '取消' }
+        )
+      } catch (e) {
+        return
+      }
+      this.compareBusy = true
+      this.compareId = ''
+      try {
+        const res = await request({
+          url: `${this.base()}/${this.protoId}/compare-pages/`,
+          method: 'post',
+          data: { page_ids: s.ids },
+        })
+        this.compareId = res.data.compare_id
+        this._compareStartAt = Date.now()
+        this.$message({
+          type: 'success', duration: 6000, showClose: true,
+          message: res.data.message || '已提交比对，正在轻量重读当前需求链接…',
+        })
+        this.pollCompare()
+      } catch (e) {
+        this.compareBusy = false
+        this.$message.error('提交比对失败：' + (e.response?.data?.detail || e.message))
+      }
+    },
+    pollCompare() {
+      if (this.compareTimer) {
+        clearTimeout(this.compareTimer)
+        this.compareTimer = null
+      }
+      const tick = async () => {
+        if (!this.compareBusy || !this.compareId) return
+        if (Date.now() - this._compareStartAt > 10 * 60 * 1000) {
+          this.compareBusy = false
+          this.$message.error('比对超时（10 分钟），请检查链接是否可访问后重试')
+          return
+        }
+        try {
+          const res = await request({
+            url: `${this.base()}/${this.protoId}/compare-pages/`,
+            method: 'get',
+            params: { compare_id: this.compareId },
+          })
+          const d = res.data
+          if (d.status === 'done') {
+            this.compareBusy = false
+            this.compareUnreliable = !!d.unreliable
+            this.compareNewCount = d.new_page_count || 0
+            this.compareDbCount = d.db_page_count || 0
+            this.compareItems = (d.items || []).map(x => ({
+              ...x,
+              // 读取不可靠时一律不自动勾选，避免把空白页误判成「有变化」而误替换
+              _checked: !!x.changed && !d.unreliable,
+              _chosen: x.matched_by === 'ambiguous' ? null : (x.new_page_no || null),
+            }))
+            this.compareWarnings = d.warnings || []
+            this.compareDialogVisible = true
+            if (!this.compareChangedCount) {
+              this.$message.info('比对完成：勾选的画布都没有检测到变化，无需替换')
+            }
+            return
+          }
+          if (d.status === 'failed') {
+            this.compareBusy = false
+            this.$message.error('比对失败：' + (d.error || '未知错误'))
+            return
+          }
+        } catch (e) {
+          // 单次轮询失败不中断（后端刚重启/网络抖动），继续等下一轮
+        }
+        this.compareTimer = setTimeout(tick, 2000)
+      }
+      this.compareTimer = setTimeout(tick, 2500)
+    },
+    async confirmCompareReplace() {
+      const chosen = (this.compareItems || []).filter(x => x._checked)
+      if (!chosen.length) {
+        this.$message.warning('请勾选要替换的画布')
+        return
+      }
+      const mapping = {}
+      for (const x of chosen) {
+        if (x.matched_by === 'ambiguous') {
+          if (!x._chosen) {
+            this.$message.warning(`P${x.page_no} ${x.page_name} 请先选择对应的新画布`)
+            return
+          }
+          mapping[x.page_id] = x._chosen
+        }
+      }
+      const names = chosen.map(x => `P${x.page_no} ${x.page_name}`).join('、')
+      try {
+        await this.$confirm(
+          `将替换 ${chosen.length} 张画布：${names}。\n\n` +
+          `只覆盖这些画布的原文/标注/截图；其余画布、任务级全局产物（需求摘要/澄清/用例/冒烟）均不动。\n` +
+          `这些画布的旧结构化/澄清/用例产物会保留但已过期，替换后请重跑它们的结构化及后续步骤。`,
+          '确认替换画布', { type: 'warning', confirmButtonText: '确认替换', cancelButtonText: '取消' }
+        )
+      } catch (e) {
+        return
+      }
+      this.compareReplacing = true
+      try {
+        const res = await request({
+          url: `${this.base()}/${this.protoId}/apply-page-replacements/`,
+          method: 'post',
+          data: { compare_id: this.compareId, page_ids: chosen.map(x => x.page_id), mapping },
+        })
+        this.compareDialogVisible = false
+        this.$message({
+          type: 'success', duration: 10000, showClose: true,
+          message: res.data.message || '替换完成',
+        })
+        this.loadDetail()
+      } catch (e) {
+        this.$message.error('替换失败：' + (e.response?.data?.detail || e.message))
+      } finally {
+        this.compareReplacing = false
+      }
+    },
     base() {
       // ⚠️ 必须带 `/api` 前缀。后端真实路由是 `path('api/requirement-analysis/', ...)`，
       // 不带 /api 的形态**只有 log-viewer / log-raw 两个别名**，其余接口一律 404。
