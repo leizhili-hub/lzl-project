@@ -299,6 +299,10 @@ class ModaoExtractor:
         self.media_root = media_root
         self.shot_dir = os.path.join(media_root, 'modao', self.run_id)
         os.makedirs(self.shot_dir, exist_ok=True)
+        # 截图链路的降级/缺段告警（_screenshot_canvas_roi 写入，extract 循环消费）。
+        # 单独挂实例而不是 logger，是为了让它能汇总进顶层 warnings —— 轻量比对
+        # 只读顶层 warnings 做可靠性护栏，截断图必须能触发「默认不勾选」。
+        self._shot_warnings: List[str] = []
 
     # ---------- 断点续读检查点 ----------
     # 背景：Playwright 逐页读取有 1800s 整体超时（见 extract_sync）。旧实现把 pages
@@ -681,6 +685,14 @@ class ModaoExtractor:
                             _sf.write(f'[STAGE][{time.strftime("%H:%M:%S")}] page {idx} DONE\n')
                     except Exception:
                         pass
+                    # 截图链路的降级/缺段告警：既写进本页 extraction_warnings，
+                    # 也汇总进顶层 warnings —— 轻量比对只读顶层 warnings 做可靠性护栏，
+                    # 截断图必须能触发「默认不勾选」，不能被当成可信差异替换。
+                    _shot_warns = list(getattr(self, '_shot_warnings', []) or [])
+                    if _shot_warns:
+                        extraction_warnings = list(extraction_warnings) + _shot_warns
+                        warnings.extend(_shot_warns)
+                        self._shot_warnings = []
                     pages.append({
                         'page_no': idx,
                         'page_name': page_name,
@@ -4263,6 +4275,18 @@ class ModaoExtractor:
         return true;
     }'''
 
+    # 墨刀按视口懒渲染 .widget：视口偏小时只挂载可见画板，_MODAO_BOUNDS_JS 的
+    # 并集会漏掉右侧画板（实测 #138 P11：视口 1920 只渲染 4 个画板，放大到 4400
+    # 后渲染 7 个、包围盒宽 1280→2978）。.zoom-area 的 scrollWidth/scrollHeight
+    # 是画布真实内容尺寸、不受视口裁剪，归一化到 100% 后即等于 CSS 像素，
+    # 可据此一次性把视口放大到能容纳整幅画布，再重算包围盒。
+    _MODAO_CANVAS_EXTENT_JS = '''() => {
+        const za = document.querySelector('.zoom-area') ||
+                   document.querySelector('[class*="zoom-area"]');
+        if (!za) return null;
+        return { w: Math.round(za.scrollWidth), h: Math.round(za.scrollHeight) };
+    }'''
+
     # 取画布真实内容元素（.widget 等）的包围盒，而非 img/canvas 猜测
     _MODAO_BOUNDS_JS = '''() => {
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, count = 0;
@@ -4552,6 +4576,34 @@ class ModaoExtractor:
                 return shot_path, [shot_path]
             x, y, w, h = box
 
+        # 3.5) 【宽画布修复 2026-12-02】墨刀按视口懒渲染 .widget：视口偏小时只挂载
+        #      可见画板，包围盒会漏掉右侧画板（实测 #138 P11：1920 视口只渲染 4 个
+        #      画板，放大到 4400 后渲染 7 个、包围盒 1280→2978）。用 .zoom-area 的
+        #      scrollWidth/scrollHeight（画布真实内容尺寸，不受视口裁剪）判断，
+        #      一次性把视口放大到能容纳整幅画布，再重算包围盒。
+        #      仅当真实宽度明显大于当前包围盒时才触发，不影响其余正常画布。
+        try:
+            extent = await page.evaluate(self._MODAO_CANVAS_EXTENT_JS)
+        except Exception:
+            extent = None
+        if extent and extent.get('w', 0) > w + 200:
+            try:
+                need_w = min(max(int(extent['w']) + 120, 1280), MAX_VIEWPORT)
+                need_h = min(max(int(extent['h']) + 120, 900), MAX_VIEWPORT)
+                vs0 = page.viewport_size or {}
+                if need_w > vs0.get('width', 0) or need_h > vs0.get('height', 0):
+                    await page.set_viewport_size({'width': need_w, 'height': need_h})
+                    await page.wait_for_timeout(900)
+                    _b2 = await page.evaluate(self._MODAO_BOUNDS_JS)
+                    if _b2 and _b2.get('w', 0) > 0:
+                        x, y, w, h = _b2['x'], _b2['y'], _b2['w'], _b2['h']
+                    logger.info(f'[截图] 宽画布预扩展视口 → {need_w}x{need_h}；'
+                                f'包围盒 {w:.0f}x{h:.0f}'
+                                f'（真实 {extent["w"]}x{extent["h"]}）')
+            except Exception as e:
+                logger.warning(f'[截图] 宽画布预扩展失败: {e}')
+                self._shot_warnings.append('宽画布预扩展失败，截图可能不完整')
+
         # 4) 视口扩展：包围盒超出视口时扩大视口，避免只截到视口内部分
         vs = page.viewport_size or {}
         if w > vs.get('width', 1440) - 40 or h > vs.get('height', 900) - 40:
@@ -4620,7 +4672,7 @@ class ModaoExtractor:
         }
 
         async def _capture_region(cx, cy, cw, ch):
-            """对页面坐标区域截图，返回 PNG bytes；长边超采样上限时走 CDP。"""
+            """对页面坐标区域截图，返回 PNG bytes；超视口/超采样上限时走 CDP。"""
             _clip = {
                 'x': max(0, math.floor(cx)),
                 'y': max(0, math.floor(cy)),
@@ -4629,8 +4681,13 @@ class ModaoExtractor:
             }
             if _clip['width'] < 10 or _clip['height'] < 10:
                 return None
-            try:
-                if max(_clip['width'], _clip['height']) * self._SHOT_SCALE > 8192:
+            # 分段网格可能落在当前视口右侧；旧实现 CDP 写死
+            # captureBeyondViewport=False，这些段会静默截成空白 → #138 P11 只剩 seg1。
+            _vs = page.viewport_size or {}
+            _beyond = (_clip['x'] + _clip['width'] > _vs.get('width', 1440) + 2 or
+                       _clip['y'] + _clip['height'] > _vs.get('height', 900) + 2)
+            if _beyond or max(_clip['width'], _clip['height']) * self._SHOT_SCALE > 8192:
+                try:
                     cdp = await page.context.new_cdp_session(page)
                     import base64 as _b64
                     _r = await cdp.send('Page.captureScreenshot', {
@@ -4638,9 +4695,12 @@ class ModaoExtractor:
                         'clip': {'x': _clip['x'], 'y': _clip['y'],
                                  'width': _clip['width'], 'height': _clip['height'],
                                  'scale': 1},
-                        'captureBeyondViewport': False,
+                        'captureBeyondViewport': True,
                     })
                     return _b64.b64decode(_r['data'])
+                except Exception:
+                    pass  # 退回普通截图，由下面的兜底处理
+            try:
                 return await page.screenshot(clip=_clip, type='png')
             except Exception:
                 try:
@@ -4689,6 +4749,12 @@ class ModaoExtractor:
                     if self._postprocess_shot(_seg_bytes, _seg_path):
                         segments_paths.append(_seg_path)
                     _seg_no += 1
+            _expected = _n_cols * _n_rows
+            if len(segments_paths) < _expected:
+                _msg = (f'截图分段不完整：预期 {_expected} 段、实际 {len(segments_paths)} 段'
+                        f'（画布 {w:.0f}x{h:.0f}）；右侧/下方内容可能被裁掉，请人工核对')
+                logger.warning(f'[截图] {_msg}')
+                self._shot_warnings.append(_msg)
             if segments_paths:
                 logger.info(f'[截图] 超宽/超高画布 {w:.0f}×{h:.0f} 切片为 {len(segments_paths)} 段'
                             f'（网格 {_n_cols}×{_n_rows}）')

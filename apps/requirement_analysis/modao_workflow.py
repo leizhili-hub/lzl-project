@@ -7142,8 +7142,17 @@ def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
         warnings.append(
             f'本次轻量读取到 {len(new_pages)} 页，少于库中已记录的 {db_page_count} 页；'
             f'可能有画布被删除、链接需要登录/cookie，或页面树未完全展开，请核对后再替换')
+    # 截图链路的缺段/降级告警既落在每页 extraction_warnings、也汇总进了顶层
+    # warnings（见 modao_extractor.extract 循环），这里两边都兜住：
+    # 截断图必须触发「默认不勾选」，不能被当成可信差异替换。
+    _shot_bad = ('截图分段不完整', '宽画布预扩展失败', '截图可能不完整')
+    for _np in new_pages:
+        for _w in (_np.get('extraction_warnings') or []):
+            if any(k in str(_w) for k in _shot_bad):
+                warnings.append(f'截图链路告警（第{_np.get("page_no")}页）：{_w}')
     _bad_keys = ('SPA 未正常渲染', '重复截图', '链接已失效',
-                 '少于库中已记录', '可能需登录')
+                 '少于库中已记录', '可能需登录',
+                 '截图分段不完整', '宽画布预扩展失败', '截图可能不完整')
     unreliable = any(any(k in str(w) for k in _bad_keys) for w in warnings)
 
     payload = {

@@ -600,3 +600,77 @@ class DeletePagesTests(SimpleTestCase):
         self.assertEqual(result['purged_entries'], 2)
         self.assertEqual(result['labels'], ['P12 教程说明', 'P13 器械识别页'])
         self.assertEqual(json.loads(proto.extracted_json)['pages'][0]['page_name'], '教程说明')
+
+
+# ---------------------------------------------------------------------------
+# 宽画布截图修复（2026-12-02）
+# 墨刀按视口懒渲染画板：视口偏小时只截到左侧几个画板，分段只剩 seg1。
+# 这类「截图分段不完整」必须能触发比对护栏（unreliable → 前端默认不勾选），
+# 否则一张被裁掉的图会被当成可信差异替换进库（#138 P11 实测踩过）。
+# ---------------------------------------------------------------------------
+class WideCanvasGuardTests(SimpleTestCase):
+    def setUp(self):
+        _FakeExtractor.init_kwargs = []
+        _FakeExtractor.sync_kwargs = []
+        _FakeExtractor.result = {'pages': _fake_new_pages(), 'warnings': []}
+
+    def _run(self, pages, warnings):
+        _FakeExtractor.result = {'pages': pages, 'warnings': warnings}
+        proto, _ = _make_proto()
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(mw, 'MEDIA_ROOT', tmp), \
+             patch('apps.requirement_analysis.modao_extractor.ModaoExtractor', _FakeExtractor):
+            return mw.compare_pages_for_proto(proto, [2], 'c0ffee123456')
+
+    def test_missing_segments_in_page_warning_marks_unreliable(self):
+        """每页 extraction_warnings 里的缺段告警要被兜进顶层 warnings。"""
+        pages = _fake_new_pages()
+        pages[1]['extraction_warnings'] = [
+            '截图分段不完整：预期 2 段、实际 1 段（画布 2978x993）；'
+            '右侧/下方内容可能被裁掉，请人工核对']
+        payload = self._run(pages, [])
+        self.assertTrue(payload['unreliable'])
+        self.assertTrue(any('截图分段不完整' in w for w in payload['warnings']))
+
+    def test_missing_segments_in_top_warnings_marks_unreliable(self):
+        payload = self._run(_fake_new_pages(), ['截图分段不完整：预期 2 段、实际 1 段'])
+        self.assertTrue(payload['unreliable'])
+
+    def test_wide_canvas_expand_failure_marks_unreliable(self):
+        payload = self._run(_fake_new_pages(), ['宽画布预扩展失败，截图可能不完整'])
+        self.assertTrue(payload['unreliable'])
+
+    def test_normal_compare_stays_reliable(self):
+        """正常读取不能被误标不可信，否则每次弹窗都默认不勾选、功能是废的。"""
+        payload = self._run(_fake_new_pages(), [])
+        self.assertFalse(payload['unreliable'])
+
+
+class ScreenshotLinkTests(SimpleTestCase):
+    """防止宽画布修复的关键接线被回退（CDP 参数、视口预扩展、告警汇总）。"""
+    def _source(self):
+        import inspect
+        from apps.requirement_analysis import modao_extractor as me
+        return inspect.getsource(me)
+
+    def test_canvas_extent_probe_and_viewport_expansion_exist(self):
+        s = self._source()
+        self.assertIn('_MODAO_CANVAS_EXTENT_JS', s)
+        self.assertIn('scrollWidth', s)
+        self.assertIn('宽画布预扩展视口', s)
+
+    def test_cdp_captures_beyond_viewport(self):
+        s = self._source()
+        self.assertIn("'captureBeyondViewport': True", s)
+        self.assertNotIn("'captureBeyondViewport': False", s)
+
+    def test_shot_warnings_are_consumed_into_top_warnings(self):
+        s = self._source()
+        self.assertIn('warnings.extend(_shot_warns)', s)
+        self.assertIn('截图分段不完整', s)
+
+    def test_extractor_starts_with_empty_shot_warnings(self):
+        from apps.requirement_analysis.modao_extractor import ModaoExtractor
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = ModaoExtractor(run_id='unit_probe', media_root=tmp)
+            self.assertEqual(ex._shot_warnings, [])
