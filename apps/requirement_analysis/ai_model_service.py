@@ -1002,9 +1002,13 @@ class AIModelService:
             'top_p': config.top_p,
             'stream': False
         }
-        # 推理模型（deepseek-v4-pro）降低思考强度：思考与回答共用 max_tokens 总预算，
+        # 推理模型降低思考强度：思考与回答共用 max_tokens 总预算，
         # 全量思考易把预算耗尽导致 content 为空；low 后思考骤减、耗时显著下降。
-        if config.model_name == 'deepseek-v4-pro':
+        # 2026-12-01 补充 deepseek-flash：它同样是推理模型（实测返回 reasoning_content），
+        # 此前只覆盖 deepseek-v4-pro，导致 writer(deepseek-flash) 生成用例时偶发
+        # 「思考吃满 16000、content 为空」，表现为「用例生成为空（0 条）」整段失败。
+        # 实测同一 prompt 下 reasoning_tokens 由 71 降到 26。
+        if config.model_name in ('deepseek-v4-pro', 'deepseek-flash'):
             data['reasoning_effort'] = 'low'
         
         # 确保base_url不以/结尾
